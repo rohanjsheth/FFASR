@@ -12,8 +12,8 @@ import torch
 from datasets import Audio, load_dataset
 from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
 
-from data_utils.data_utils import get_groups, sample_scene_recipe
-from scripts.evaluate_snr_wer import TREBLE_MONO_PARQUET, render_in_band
+from data_utils.data_utils import get_groups, render_clean_scene, sample_scene_recipe
+from scripts.evaluate_snr_wer import BAND_ORDER, TREBLE_MONO_PARQUET, render_in_band
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -71,7 +71,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             cache_dir=cache_dir).cast_column("audio", Audio(decode=False))
     rir_ds = load_dataset("parquet", data_files=args.rir_parquet, split="train",
                           cache_dir=cache_dir).cast_column("audio", Audio(decode=False))
-    groups = get_groups(rir_ds)
+    groups = get_groups(rir_ds, min_rirs=1 + args.number_of_noises)
 
     processor = AutoProcessor.from_pretrained(args.base_model, cache_dir=cache_dir)
     base = load(args.base_model, cache_dir)
@@ -80,20 +80,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     rng = np.random.default_rng(args.seed)
     indices = [int(i) for i in rng.choice(len(speech_ds), args.samples, replace=False)]
 
+    band_index = None if args.band == "clean" else BAND_ORDER.index(args.band) + 1
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as handle:
         for n, speech_index in enumerate(indices, 1):
-            recipe_rng = np.random.default_rng(np.random.SeedSequence([args.seed, speech_index, 0]))
-            recipe = sample_scene_recipe(
-                speech_index=speech_index, noise_ds=noise_ds, groups=groups,
-                rng=recipe_rng, number_of_noises=args.number_of_noises,
-            )
-            target_rng = np.random.default_rng(np.random.SeedSequence([args.seed, speech_index, 1]))
-            recipe, scene, _ = render_in_band(
-                base_recipe=recipe, requested_band=args.band, target_rng=target_rng,
-                speech_ds=speech_ds, noise_ds=noise_ds, rir_ds=rir_ds,
-                sample_rate=args.sample_rate, max_attempts=20,
-            )
+            if args.band == "clean":
+                scene = render_clean_scene(speech_index, speech_ds, args.sample_rate)
+                final_snr_db = None
+            else:
+                recipe_rng = np.random.default_rng(np.random.SeedSequence([args.seed, speech_index, 0]))
+                recipe = sample_scene_recipe(
+                    speech_index=speech_index, noise_ds=noise_ds, groups=groups,
+                    rng=recipe_rng, number_of_noises=args.number_of_noises,
+                )
+                target_rng = np.random.default_rng(
+                    np.random.SeedSequence([args.seed, speech_index, band_index])
+                )
+                recipe, scene, _ = render_in_band(
+                    base_recipe=recipe, requested_band=args.band, target_rng=target_rng,
+                    speech_ds=speech_ds, noise_ds=noise_ds, rir_ds=rir_ds,
+                    sample_rate=args.sample_rate, max_attempts=20,
+                )
+                final_snr_db = float(scene["metadata"]["final_snr_db"])
 
             inputs = processor.apply_transcription_request(
                 audio=[scene["audio"]], language=args.language,
@@ -105,7 +113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             diff = t - b
             record = {
                 "speech_index": speech_index,
-                "final_snr_db": float(recipe.target_snr_db),
+                "final_snr_db": final_snr_db,
                 "frames": int(b.shape[-2]),
                 "rel_l2": float(diff.norm() / b.norm()),
                 "cosine": float(

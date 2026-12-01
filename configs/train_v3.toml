@@ -1,0 +1,96 @@
+# Tiro v3 training config: dry-teacher q_c KL distillation on Musci-ASR-1.7B.
+#
+# Key upgrades over configs/train.toml (v2 reference, kept untouched):
+# - Base/teacher model: Musci-research/Musci-ASR-qwen-1019-hf (Apache-2.0 GRPO
+#   fine-tune of Qwen3-ASR-1.7B). Distilling directly against Musci's frozen
+#   decoder eliminates the post-hoc graft interface tax on clean/Open ASR benchmarks.
+# - teacher_mode = "dry": teacher hears dry anechoic speech while student hears
+#   reverberant + noisy speech, teaching joint dereverberation and denoising via
+#   separate student/teacher label masks in DistillTrainer.
+# - Low-SNR-tilted SNR distribution, full-clip noise offsets, intermittent-noise
+#   gain clamping, and moving-talker RIR crossfades (20%).
+#
+# Runpod reminder (docs/hf-cache-gotcha.md):
+#   Export HF_HUB_CACHE=/workspace/.hf_cache (or your persistent volume) before
+#   launching so Hugging Face downloads do not fill the container overlay.
+# Validation reminder:
+#   Point speech_validation_parquet at an out-of-domain corpus (e.g. VoxPopuli)
+#   or regenerate speech_dev.parquet with the speaker-grouped build_speech_mix.py.
+
+[model]
+model_id = "Musci-research/Musci-ASR-qwen-1019-hf"
+load_dtype = "float32"
+
+[datasets]
+speech_train_parquet = "/root/data/speech_mix.parquet"
+speech_validation_parquet = "/root/data/speech_dev.parquet"
+text_column = "text_normalized"
+min_duration_seconds = 2.0
+max_transcript_chars = 1000
+noise_id = "bilguun/musan-noise"
+noise_split = "train"
+rir_parquet = "https://huggingface.co/datasets/treble-technologies/Treble10-RIR/resolve/main/data/rir_mono-00000-of-00001.parquet"
+train_rir_parquet = "hf://datasets/rohansheth/AcousticRooms/acoustic_rooms_r20.parquet"
+
+[paths]
+cache_dir = ".hf_cache"
+output_root = "outputs_v3"
+
+[scene]
+sample_rate = 16000
+language = "English"
+base_seed = 42
+number_of_noises = 2
+clean_probability = 0.15
+# Low-SNR-tilted noisy schedule: ~45% low [-5, 6], ~25% mid [6, 14], ~15% high [14, 24]
+# (plus 15% clean above). Each entry is [low_db, high_db, weight].
+snr_bands = [
+    [-5.0, 6.0, 0.53],
+    [6.0, 14.0, 0.29],
+    [14.0, 24.0, 0.18],
+]
+full_noise_offset = true
+moving_probability = 0.20
+clamp_intermittent_noise = true
+
+[validation]
+num_examples = 768
+seed = 43
+clean_probability = 0.0
+wer_examples = 768
+wer_batch_size = 16
+wer_max_new_tokens = 256
+
+[objective]
+distill = true
+teacher_mode = "dry"
+temperature = 1.0
+ce_weight = 0.0
+# Must stay false under KL distillation so punctuation stays anchored to teacher.
+mask_punctuation = false
+
+[training]
+per_device_train_batch_size = 16
+per_device_eval_batch_size = 16
+gradient_accumulation_steps = 2
+dataloader_num_workers = 24
+
+learning_rate = 2e-6
+lr_scheduler_type = "cosine"
+warmup_steps = 0.03
+weight_decay = 0.01
+max_grad_norm = 1.0
+num_train_epochs = 2.0
+bf16 = true
+fp16 = false
+gradient_checkpointing = true
+
+eval_strategy = "steps"
+eval_steps = 300
+save_strategy = "steps"
+save_steps = 300
+save_total_limit = 5
+load_best_model_at_end = false
+logging_steps = 10
+remove_unused_columns = false
+report_to = "none"

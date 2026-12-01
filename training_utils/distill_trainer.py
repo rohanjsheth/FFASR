@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.nn.functional as F
 from transformers import Trainer
 
 if TYPE_CHECKING:
@@ -20,6 +22,14 @@ def split_teacher_inputs(inputs: dict[str, Any]) -> tuple[dict[str, Any], dict[s
     return student, teacher
 
 
+def _resolve_autocast_dtype(args: Any) -> torch.dtype | None:
+    if getattr(args, "bf16", False):
+        return torch.bfloat16
+    if getattr(args, "fp16", False):
+        return torch.float16
+    return None
+
+
 class DistillTrainer(Trainer):
     def __init__(
         self,
@@ -29,33 +39,109 @@ class DistillTrainer(Trainer):
         ce_weight: float = 0.0,
         **kwargs: Any,
     ) -> None:
+        if temperature <= 0:
+            raise ValueError(f"temperature must be positive, got {temperature}")
+        if not 0.0 <= ce_weight <= 1.0:
+            raise ValueError(f"ce_weight must be in [0, 1], got {ce_weight}")
         super().__init__(*args, **kwargs)
         self._teacher_model = teacher_model
-        self._temperature = temperature
-        self._ce_weight = ce_weight
+        self._temperature = float(temperature)
+        self._ce_weight = float(ce_weight)
 
     def compute_loss(
         self,
         model: Module,
         inputs: dict[str, Any],
         return_outputs: bool = False,
+        num_items_in_batch: int | Tensor | None = None,
         **kwargs: Any,
     ) -> Tensor | tuple[Tensor, Any]:
         student_inputs, teacher_inputs = split_teacher_inputs(inputs)
         if not teacher_inputs:
-            return super().compute_loss(model, inputs, return_outputs, **kwargs)
+            return super().compute_loss(
+                model,
+                inputs,
+                return_outputs=return_outputs,
+                num_items_in_batch=num_items_in_batch,
+                **kwargs,
+            )
 
-        student_logits = model(**student_inputs).logits[:, :-1]
+        # Pop labels before forwarding so neither model runs an unused full-vocab
+        # fp32 cross-entropy pass inside Qwen3ASRForConditionalGeneration.forward.
+        student_labels = student_inputs.pop("labels")
+        teacher_labels = teacher_inputs.pop("labels")
 
-        # accelerate autocasts only the model it prepared; the teacher is not one.
-        with torch.no_grad(), torch.autocast(self.args.device.type, dtype=torch.bfloat16):
+        student_outputs = model(**student_inputs)
+        student_logits = student_outputs.logits[:, :-1]
+
+        # accelerate autocasts only the model it prepared; mirror training precision
+        # on the frozen teacher without hardcoding bfloat16.
+        autocast_dtype = _resolve_autocast_dtype(self.args)
+        autocast_ctx = (
+            torch.autocast(self.args.device.type, dtype=autocast_dtype)
+            if autocast_dtype is not None
+            else contextlib.nullcontext()
+        )
+        with torch.no_grad(), autocast_ctx:
             teacher_logits = self._teacher_model(**teacher_inputs).logits[:, :-1]
 
-        mask = student_inputs["labels"][:, 1:] != -100
+        # Select supervised text positions independently on each side so dry
+        # teacher audio (fewer <|audio_pad|> frames) aligns 1-to-1 with student
+        # text tokens without ever materializing full-sequence fp32 logits.
+        s_mask = student_labels[:, 1:] != -100
+        t_mask = teacher_labels[:, 1:] != -100
 
-        teacher_probs = (teacher_logits / self._temperature).softmax(-1)
-        student_logp = (student_logits / self._temperature).log_softmax(-1)
-        loss = -(teacher_probs * student_logp).sum(-1)
-        loss = (loss * mask).sum() / mask.sum() * self._temperature**2
+        s_count = int(s_mask.sum().item())
+        t_count = int(t_mask.sum().item())
+        if s_count != t_count:
+            raise ValueError(
+                f"Student and teacher supervised token counts differ ({s_count} vs {t_count}); "
+                "ensure student and teacher batches share identical transcripts and label masking."
+            )
 
-        return loss
+        if s_count == 0:
+            zero = student_logits.sum() * 0.0
+            return (zero, student_outputs) if return_outputs else zero
+
+        s_logits = student_logits[s_mask].float()
+        t_logits = teacher_logits[t_mask].float()
+
+        teacher_probs = (t_logits / self._temperature).softmax(dim=-1)
+        student_logp = (s_logits / self._temperature).log_softmax(dim=-1)
+        # Guard 0 * -inf = NaN if any logit were ever masked to -inf.
+        terms = torch.where(teacher_probs > 0, teacher_probs * student_logp, 0.0)
+        kl_sum = -terms.sum() * (self._temperature**2)
+
+        # Normalize by num_items_in_batch when Trainer supplies the GA-summed
+        # token count, avoiding 2x loss/gradient inflation under gradient accumulation.
+        if num_items_in_batch is not None:
+            if isinstance(num_items_in_batch, torch.Tensor):
+                denom = num_items_in_batch.to(device=kl_sum.device, dtype=kl_sum.dtype).clamp_min(1.0)
+            else:
+                denom = torch.tensor(
+                    max(1.0, float(num_items_in_batch)), device=kl_sum.device, dtype=kl_sum.dtype
+                )
+        else:
+            denom = torch.tensor(float(s_count), device=kl_sum.device, dtype=kl_sum.dtype)
+
+        loss = kl_sum / denom
+
+        if self._ce_weight > 0.0:
+            targets = student_labels[:, 1:][s_mask]
+            ce_loss = F.cross_entropy(s_logits, targets, reduction="sum") / denom
+            loss = (1.0 - self._ce_weight) * loss + self._ce_weight * ce_loss
+
+        # Mirror HF Trainer.compute_loss: when average_tokens_across_devices is
+        # enabled on multi-GPU runs, num_items_in_batch is summed across all
+        # ranks, so scale back up to undo DDP's 1/N gradient average.
+        if (
+            self.args.average_tokens_across_devices
+            and (self.model_accepts_loss_kwargs or self.compute_loss_func)
+            and num_items_in_batch is not None
+        ):
+            loss_scale = self.accelerator.num_processes
+            if (pc := getattr(self.accelerator, "parallelism_config", None)) is not None:
+                loss_scale //= pc.tp_size
+            loss = loss * (loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu)
+
+        return (loss, student_outputs) if return_outputs else loss

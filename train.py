@@ -1,4 +1,6 @@
 import argparse
+import hashlib
+import json
 import tomllib
 from pathlib import Path
 from typing import Any, Sequence
@@ -126,6 +128,51 @@ def resolve_load_dtype(load_dtype_name: str) -> torch.dtype:
     return model_dtype
 
 
+def resolve_teacher_dtype(
+    training_config: dict[str, Any],
+    model_dtype: torch.dtype,
+) -> torch.dtype:
+    if training_config.get("bf16", False):
+        return torch.bfloat16
+    if training_config.get("fp16", False):
+        return torch.float16
+    return model_dtype
+
+
+def validation_cache_path(
+    cache_dir: str,
+    fold: int,
+    dataset_config: dict[str, Any],
+    scene_config: dict[str, Any],
+    validation_config: dict[str, Any],
+) -> Path:
+    fingerprint_payload = {
+        "fold": fold,
+        "speech_validation_parquet": dataset_config["speech_validation_parquet"],
+        "rir_parquet": dataset_config["rir_parquet"],
+        "train_rir_parquet": dataset_config.get("train_rir_parquet"),
+        "noise_id": dataset_config["noise_id"],
+        "noise_split": dataset_config["noise_split"],
+        "min_duration_seconds": dataset_config["min_duration_seconds"],
+        "max_transcript_chars": dataset_config.get("max_transcript_chars", 1000),
+        "sample_rate": scene_config["sample_rate"],
+        "number_of_noises": scene_config["number_of_noises"],
+        "clean_probability": validation_config["clean_probability"],
+        "seed": validation_config["seed"],
+        "num_examples": validation_config["num_examples"],
+        "wer_examples": validation_config["wer_examples"],
+    }
+    digest = hashlib.sha256(
+        json.dumps(fingerprint_payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:12]
+    return Path(cache_dir) / (
+        f"val-scenes-fold{fold}"
+        f"-seed{validation_config['seed']}"
+        f"-n{validation_config['wer_examples']}"
+        f"-{digest}.npz"
+    )
+
+
 def build_model(
     model_id: str,
     cache_dir: str,
@@ -208,6 +255,11 @@ def train(config: dict[str, Any], fold: int) -> None:
         number_of_noises=scene_config["number_of_noises"],
         clean_probability=scene_config["clean_probability"],
         teacher=distill,
+        teacher_mode=objective_config.get("teacher_mode", "reverb"),
+        snr_bands=scene_config.get("snr_bands"),
+        full_noise_offset=scene_config.get("full_noise_offset", False),
+        moving_probability=scene_config.get("moving_probability", 0.0),
+        clamp_intermittent_noise=scene_config.get("clamp_intermittent_noise", False),
     )
     validation_dataset = SceneDataset(
         speech_ds=validation_speech_ds,
@@ -242,19 +294,21 @@ def train(config: dict[str, Any], fold: int) -> None:
                 num_examples=validation_config["wer_examples"],
                 batch_size=validation_config["wer_batch_size"],
                 max_new_tokens=validation_config["wer_max_new_tokens"],
-                scene_cache=Path(cache_dir)
-                / (
-                    f"val-scenes-fold{fold}"
-                    f"-seed{validation_config['seed']}"
-                    f"-n{validation_config['wer_examples']}.npz"
+                scene_cache=validation_cache_path(
+                    cache_dir=cache_dir,
+                    fold=fold,
+                    dataset_config=dataset_config,
+                    scene_config=scene_config,
+                    validation_config=validation_config,
                 ),
             ),
         ],
     }
 
     if distill:
-        # Inference only, no optimizer state, so fp32 buys nothing here.
-        teacher_model = build_teacher(model_config["model_id"], cache_dir, torch.bfloat16)
+        # Inference only, no optimizer state; match configured training precision.
+        teacher_dtype = resolve_teacher_dtype(training_config, model_dtype)
+        teacher_model = build_teacher(model_config["model_id"], cache_dir, teacher_dtype)
         trainer = DistillTrainer(
             **trainer_kwargs,
             teacher_model=teacher_model,

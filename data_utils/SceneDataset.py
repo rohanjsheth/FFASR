@@ -1,7 +1,10 @@
+from collections.abc import Sequence
+
 from datasets import Dataset as HFDataset
 from data_utils.data_utils import (
     RIRIndex,
     RenderedScene,
+    TeacherMode,
     get_groups,
     render_scene_from_recipe,
     render_clean_scene,
@@ -22,18 +25,36 @@ class SceneDataset(Dataset):
         number_of_noises: int = 2,
         clean_probability: float = 0.25,
         teacher: bool = False,
+        teacher_mode: TeacherMode = "reverb",
+        snr_bands: Sequence[Sequence[float]] | None = None,
+        full_noise_offset: bool = False,
+        moving_probability: float = 0.0,
+        clamp_intermittent_noise: bool = False,
     ) -> None:
+        if teacher_mode not in ("dry", "reverb"):
+            raise ValueError(f"Unknown teacher_mode {teacher_mode!r}; expected 'dry' or 'reverb'")
+        if not 0.0 <= moving_probability <= 1.0:
+            raise ValueError(f"moving_probability must be in [0, 1], got {moving_probability}")
+
         self._speech_ds = speech_ds
         self._noise_ds = noise_ds
         self._rir_ds = rir_ds
-        self._groups: RIRIndex = get_groups(rir_ds)
+        self._groups: RIRIndex = get_groups(rir_ds, min_rirs=1 + number_of_noises)
+        if not self._groups:
+            raise ValueError(
+                f"No (Room, Receiver Label) group has at least {1 + number_of_noises} RIRs"
+            )
         self._base_seed = base_seed
         self._sample_rate = sample_rate
         self._number_of_noises = number_of_noises
         self._epoch = 0
         self._clean_probability = clean_probability
         self._teacher = teacher
-
+        self._teacher_mode: TeacherMode = teacher_mode
+        self._snr_bands = snr_bands
+        self._full_noise_offset = full_noise_offset
+        self._moving_probability = moving_probability
+        self._clamp_intermittent_noise = clamp_intermittent_noise
 
     def __len__(self) -> int:
         return len(self._speech_ds)
@@ -48,10 +69,25 @@ class SceneDataset(Dataset):
                 scene["teacher_audio"] = scene["audio"]
             return scene
 
-        recipe = sample_scene_recipe(idx, self._noise_ds, self._groups, rng, self._number_of_noises)
+        recipe = sample_scene_recipe(
+            idx,
+            self._noise_ds,
+            self._groups,
+            rng,
+            self._number_of_noises,
+            snr_bands=self._snr_bands,
+            full_noise_offset=self._full_noise_offset,
+            moving_probability=self._moving_probability,
+        )
         return render_scene_from_recipe(
-            recipe, self._speech_ds, self._noise_ds, self._rir_ds, self._sample_rate,
+            recipe,
+            self._speech_ds,
+            self._noise_ds,
+            self._rir_ds,
+            self._sample_rate,
             teacher=self._teacher,
+            teacher_mode=self._teacher_mode,
+            clamp_intermittent_noise=self._clamp_intermittent_noise,
         )
 
     def set_epoch(self, epoch: int) -> None:

@@ -17,6 +17,9 @@ def transcribe_batch(
     max_new_tokens: int,
     device: Any,
     model_dtype: Any,
+    *,
+    num_beams: int = 1,
+    no_repeat_ngram_size: int = 0,
 ) -> list[str]:
     processor_inputs = processor.apply_transcription_request(
         audio=[scene["audio"] for scene in scenes],
@@ -26,14 +29,17 @@ def transcribe_batch(
     prompt_length = processor_inputs["input_ids"].shape[1]
     processor_inputs = processor_inputs.to(device, model_dtype)
 
+    gen_kwargs: dict[str, Any] = {
+        "do_sample": False,
+        "num_beams": num_beams,
+        "max_new_tokens": max_new_tokens,
+        "use_cache": True,
+    }
+    if no_repeat_ngram_size > 0:
+        gen_kwargs["no_repeat_ngram_size"] = no_repeat_ngram_size
+
     with torch.inference_mode():
-        output_ids = model.generate(
-            **processor_inputs,
-            do_sample=False,
-            num_beams=1,
-            max_new_tokens=max_new_tokens,
-            use_cache=True,
-        )
+        output_ids = model.generate(**processor_inputs, **gen_kwargs)
 
     generated_ids = [output[prompt_length:] for output in output_ids]
     decoded = processor.batch_decode(
@@ -77,7 +83,8 @@ def transcribe_with_scores(
     for step, step_scores in enumerate(output.scores):
         logprobs = torch.log_softmax(step_scores.float(), dim=-1)
         probs = logprobs.exp()
-        entropy = -(probs * logprobs).sum(-1)
+        # Guard 0.0 * -inf = NaN when a logits processor masks tokens to -inf.
+        entropy = -torch.where(probs > 0, probs * logprobs, 0.0).sum(-1)
         chosen = generated[:, step]
         picked = logprobs.gather(1, chosen.unsqueeze(1)).squeeze(1)
         for row in range(generated.shape[0]):

@@ -14,6 +14,11 @@ if TYPE_CHECKING:
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 
+# Whisper's normalizer expands currency/percent symbols into words ("dollars",
+# "percent"), so keep them supervised even when punctuation masking is enabled.
+_NORMALIZER_EXPANDED = frozenset("$%")
+
+
 def punctuation_token_ids(tokenizer: PreTrainedTokenizerBase) -> Tensor:
     special = set(tokenizer.all_special_ids)
     ids = [
@@ -21,6 +26,7 @@ def punctuation_token_ids(tokenizer: PreTrainedTokenizerBase) -> Tensor:
         for token, token_id in tokenizer.get_vocab().items()
         if token_id not in special
         and (text := tokenizer.convert_tokens_to_string([token]).strip())
+        and not any(char in _NORMALIZER_EXPANDED for char in text)
         and all(unicodedata.category(char)[0] in ("P", "S") for char in text)
     ]
     return torch.tensor(sorted(ids), dtype=torch.long)
@@ -38,6 +44,7 @@ class Qwen3ASRDataCollator:
         self._sample_rate = sample_rate
         self._language = language
         self._asr_text_id = processor.tokenizer.convert_tokens_to_ids("<asr_text>")
+        self._eos_token_id = processor.tokenizer.eos_token_id
         self._mask_punctuation = mask_punctuation
         self._punctuation_ids = punctuation_token_ids(processor.tokenizer)
 
@@ -91,8 +98,17 @@ class Qwen3ASRDataCollator:
         )
 
         for input_ids, labels in zip(batch["input_ids"], batch["labels"], strict=True):
-            boundary = (input_ids == self._asr_text_id).nonzero()[-1].item()
+            # Use the first <asr_text> marker so a literal occurrence inside a
+            # transcript cannot mask the preceding words.
+            boundary = (input_ids == self._asr_text_id).nonzero()[0].item()
             labels[: boundary + 1] = -100
+            # Mask any chat-template tokens emitted after <|im_end|> (e.g. trailing "\n")
+            # while keeping <|im_end|> itself supervised.
+            if self._eos_token_id is not None:
+                eos_positions = (input_ids[boundary + 1 :] == self._eos_token_id).nonzero()
+                if eos_positions.numel() > 0:
+                    eos_index = boundary + 1 + eos_positions[0].item()
+                    labels[eos_index + 1 :] = -100
 
         if self._mask_punctuation:
             labels = batch["labels"]

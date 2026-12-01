@@ -26,9 +26,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from data_utils.room_folds import FOLDS
 from eval_utils.text_norm import edit_distance, normalize_for_wer
 from eval_utils.transcribe import transcribe_with_scores
 from scripts.evaluate_snr_wer import (
+    BAND_ORDER,
     TREBLE_MONO_PARQUET,
     load_model,
     render_in_band,
@@ -53,7 +55,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-new-tokens", type=int, default=256)
     parser.add_argument("--max-render-attempts", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--fold", default=None)
+    parser.add_argument("--fold", type=int, choices=tuple(FOLDS), default=None)
     parser.add_argument("--cache-dir", type=Path, default=Path(".hf_cache"))
     parser.add_argument("--output", type=Path, required=True)
     return parser.parse_args(argv)
@@ -79,15 +81,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     ).cast_column("audio", Audio(decode=False))
     rir_ds = load_dataset("parquet", data_files=args.rir_parquet, split="train",
                           cache_dir=cache_dir).cast_column("audio", Audio(decode=False))
+    if args.fold is not None:
+        _, validation_rooms = FOLDS[args.fold]
+        rir_ds = rir_ds.filter(lambda room: room in validation_rooms, input_columns="Room")
     print(f"speech={len(speech_ds)} noise={len(noise_ds)} rir={len(rir_ds)}")
 
-    groups = get_groups(rir_ds)
+    groups = get_groups(rir_ds, min_rirs=1 + args.number_of_noises)
     selection_rng = np.random.default_rng(args.seed)
     indices = [int(i) for i in selection_rng.choice(len(speech_ds), args.samples, replace=False)]
 
     model, processor, device, model_dtype = load_model(args)
     args.output.parent.mkdir(parents=True, exist_ok=True)
 
+    band_index = BAND_ORDER.index(args.band) + 1
     errors = words = 0
     with args.output.open("x", encoding="utf-8") as handle:
         for start in range(0, len(indices), args.batch_size):
@@ -102,7 +108,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     rng=recipe_rng, number_of_noises=args.number_of_noises,
                 )
                 target_rng = np.random.default_rng(
-                    np.random.SeedSequence([args.seed, speech_index, 1])
+                    np.random.SeedSequence([args.seed, speech_index, band_index])
                 )
                 recipe, scene, _ = render_in_band(
                     base_recipe=base, requested_band=args.band, target_rng=target_rng,

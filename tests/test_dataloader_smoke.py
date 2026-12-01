@@ -196,18 +196,24 @@ def validate_and_print_supervised_labels(
     language: str,
 ) -> None:
     """Decode labels and verify that each intended transcript is supervised."""
+    from eval_utils.text_norm import normalize_for_wer
+
     print("Decoded non-masked labels:")
     for index, (labels, expected_text) in enumerate(
         zip(batch["labels"], expected_texts, strict=True)
     ):
         token_ids = labels[labels != -100].tolist()
-        decoded = processor.tokenizer.decode(token_ids, skip_special_tokens=False)
-        print(f"  example {index}: {decoded!r}")
-        expected_target = f"language {language}<asr_text>{expected_text}"
-        if expected_target not in decoded:
+        decoded_raw = processor.tokenizer.decode(token_ids, skip_special_tokens=False)
+        decoded_text = processor.tokenizer.decode(token_ids, skip_special_tokens=True)
+        print(f"  example {index}: {decoded_raw!r}")
+        if "<asr_text>" in decoded_raw or f"language {language}" in decoded_raw:
             raise ValueError(
-                f"Example {index} labels do not contain the expected ASR target; "
-                "check the Transformers version and processor output"
+                f"Example {index} labels still supervise prompt prefix before <asr_text>"
+            )
+        if normalize_for_wer(decoded_text) != normalize_for_wer(expected_text):
+            raise ValueError(
+                f"Example {index} labels do not match expected ASR transcript: "
+                f"{decoded_text!r} vs {expected_text!r}"
             )
 
 

@@ -109,9 +109,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--shards", type=int, default=1,
                         help="Split the output across this many parquet files.")
-    parser.add_argument("--subtype", default="PCM_16", choices=("PCM_16", "FLOAT"),
-                        help="Source is PCM_16 at peak ~0.03, so re-encoding at the "
-                             "same scale costs about one LSB and halves the size.")
+    parser.add_argument("--subtype", default="FLOAT", choices=("PCM_16", "FLOAT"),
+                        help="Default FLOAT preserves quiet late RIR tails after resampling; "
+                             "PCM_16 quantizes distant tails (~-50 dBFS peak) toward zero.")
     return parser.parse_args(argv)
 
 

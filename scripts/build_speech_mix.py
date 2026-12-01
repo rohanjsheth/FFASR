@@ -82,7 +82,10 @@ def parse_sources(entries: Sequence[str]) -> list[tuple[str, int | None]]:
         name, _, cap = entry.partition(":")
         if name not in SOURCES:
             raise ValueError(f"Unknown source {name!r}; available: {sorted(SOURCES)}")
-        parsed.append((name, int(cap) if cap else None))
+        parsed_cap = int(cap) if cap else None
+        if parsed_cap is not None and parsed_cap <= 0:
+            raise ValueError(f"Cap for source {name!r} must be positive, got {parsed_cap}")
+        parsed.append((name, parsed_cap))
     return parsed
 
 
@@ -162,13 +165,15 @@ def records(name: str, cache_dir: Path, files: Sequence[str] | None = None
     shards = list(files) if files else shard_files(name)
     if source.get("kind") == "tar":
         for record in tar_records(name, cache_dir, shards):
-            yield record["raw"], str(record["text"]), str(record["id"])
+            raw_text = record["text"]
+            yield record["raw"], "" if raw_text is None else str(raw_text), str(record["id"])
         return
     for record in stream(name, cache_dir, shards):
         identifier = str(record[source["id"]])
         if source.get("id_stem"):
             identifier = Path(identifier).stem
-        yield record["audio"]["bytes"], str(record[source["text"]]), identifier
+        raw_text = record[source["text"]]
+        yield record["audio"]["bytes"], "" if raw_text is None else str(raw_text), identifier
 
 
 def iter_rows(args: argparse.Namespace, specs: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -202,6 +207,19 @@ def iter_rows(args: argparse.Namespace, specs: list[dict[str, Any]]) -> Iterator
               f"({skipped_empty} empty, {skipped_duration} outside duration range)", flush=True)
 
 
+def distribute_caps(cap: int | None, n_groups: int) -> list[int | None]:
+    """Split a source cap across workers so the sum equals cap exactly."""
+    if n_groups <= 0:
+        return []
+    if cap is None:
+        return [None] * n_groups
+    if cap <= 0:
+        return []
+    active = min(n_groups, cap)
+    base, remainder = divmod(cap, active)
+    return [base + (1 if idx < remainder else 0) for idx in range(active)]
+
+
 def build_specs(sources: list[tuple[str, int | None]], num_proc: int) -> list[dict[str, Any]]:
     """One spec per worker per source, so from_generator can shard the list."""
     specs = []
@@ -209,12 +227,92 @@ def build_specs(sources: list[tuple[str, int | None]], num_proc: int) -> list[di
         files = shard_files(name)
         groups = [files[i::num_proc] for i in range(num_proc)]
         groups = [g for g in groups if g]
-        # A cap is per worker, so the total stays near what was asked for.
-        per_worker = None if cap is None else max(1, cap // len(groups))
-        specs.extend({"name": name, "files": g, "cap": per_worker} for g in groups)
-        print(f"{name}: {len(files)} shards over {len(groups)} workers"
-              + ("" if cap is None else f", cap {per_worker}/worker"))
+        caps = distribute_caps(cap, len(groups))
+        # When cap < len(groups), fold the extra shard groups into active workers
+        # so total requested rows equal cap regardless of --num-proc.
+        if cap is not None and len(caps) < len(groups):
+            merged: list[list[str]] = [[] for _ in range(len(caps))]
+            for idx, group in enumerate(groups):
+                merged[idx % len(caps)].extend(group)
+            groups = merged
+        specs.extend(
+            {"name": name, "files": g, "cap": worker_cap}
+            for g, worker_cap in zip(groups, caps, strict=True)
+        )
+        cap_desc = "" if cap is None else f", total cap {sum(c for c in caps if c is not None)}"
+        print(f"{name}: {len(files)} shards over {len(groups)} workers{cap_desc}")
     return specs
+
+
+def speaker_key(domain: str, record_id: str) -> str:
+    """Derive a speaker grouping key so train/val splits do not leak speakers."""
+    _, _, rest = record_id.partition("/")
+    stem = rest or record_id
+    if domain in ("libritts_r", "vctk"):
+        # LibriTTS-R: "<speaker>_<chapter>_<utt>_<seg>"; VCTK: "p225_001_mic1"
+        speaker = stem.split("_", 1)[0]
+        if speaker:
+            return f"{domain}:{speaker}"
+    return f"{domain}:{stem}"
+
+
+def split_validation_indices(
+    domains: Sequence[str],
+    record_ids: Sequence[str],
+    validation_per_domain: int,
+    seed: int,
+) -> tuple[list[int], list[int], collections.Counter[str]]:
+    """Hold out whole speakers per domain (LibriTTS-R and VCTK, incl. mic1/mic2).
+
+    Common Voice rows have no client_id in FEATURES and fall back to utterance
+    IDs; for truly out-of-domain validation, point speech_validation_parquet at
+    a separate corpus such as VoxPopuli.
+    """
+    by_domain: dict[str, dict[str, list[int]]] = {}
+    for index, (domain, record_id) in enumerate(zip(domains, record_ids, strict=True)):
+        by_domain.setdefault(domain, {}).setdefault(
+            speaker_key(domain, record_id), []
+        ).append(index)
+
+    rng = np.random.default_rng(seed)
+    held: list[int] = []
+    remaining: list[int] = []
+    counts: collections.Counter[str] = collections.Counter()
+
+    for domain in sorted(by_domain):
+        speakers = sorted(by_domain[domain])
+        order = rng.permutation(len(speakers))
+        ordered_speakers = [speakers[int(i)] for i in order]
+
+        if len(ordered_speakers) == 1:
+            # Degenerate single-speaker input: fall back to utterance split.
+            indices = list(by_domain[domain][ordered_speakers[0]])
+            rng.shuffle(indices)
+            take = min(validation_per_domain, len(indices))
+            held.extend(indices[:take])
+            remaining.extend(indices[take:])
+            counts[domain] = take
+            continue
+
+        held_indices: list[int] = []
+        held_speaker_count = 0
+        # Reserve at least one speaker for training while greedily filling dev.
+        for speaker in ordered_speakers[:-1]:
+            if len(held_indices) >= validation_per_domain:
+                break
+            held_indices.extend(by_domain[domain][speaker])
+            held_speaker_count += 1
+
+        rng.shuffle(held_indices)
+        take = min(validation_per_domain, len(held_indices))
+        held.extend(held_indices[:take])
+        counts[domain] = take
+
+        # Exclude ALL utterances of held-out speakers from train so zero speakers leak.
+        for speaker in ordered_speakers[held_speaker_count:]:
+            remaining.extend(by_domain[domain][speaker])
+
+    return held, remaining, counts
 
 
 def envelope_stats(samples: np.ndarray, sample_rate: int) -> tuple[float, float] | None:
@@ -290,17 +388,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.validation_output is not None:
         if args.validation_output.exists():
             raise FileExistsError(args.validation_output)
-        held, remaining, counts = [], [], collections.Counter()
-        for index, domain in enumerate(dataset["domain"]):
-            if counts[domain] < args.validation_per_domain:
-                counts[domain] += 1
-                held.append(index)
-            else:
-                remaining.append(index)
+        held, remaining, counts = split_validation_indices(
+            dataset["domain"], dataset["id"], args.validation_per_domain, args.seed
+        )
         dataset.select(held).to_parquet(args.validation_output)
         dataset = dataset.select(remaining)
-        print(f"held out {len(held)} for validation "
-              f"({dict(sorted(counts.items()))}) -> {args.validation_output}")
+        print(f"held out {len(held)} for validation (speaker-grouped, "
+              f"{dict(sorted(counts.items()))}) -> {args.validation_output}")
 
     dataset.to_parquet(args.output)
 

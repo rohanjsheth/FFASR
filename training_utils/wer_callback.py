@@ -1,3 +1,4 @@
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -59,27 +60,41 @@ class BandWERCallback(TrainerCallback):
             band_for(scene["metadata"].get("final_snr_db")) for scene in self._scenes
         ]
 
-    def _transcribe(self, model: Any) -> list[str]:
+    def _transcribe(self, model: Any, args: TrainingArguments | None = None) -> list[str]:
         was_training = model.training
         checkpointing = getattr(model, "is_gradient_checkpointing", False)
         if checkpointing:
             model.gradient_checkpointing_disable()
         model.eval()
+        # With load_dtype="float32" and bf16=True, model.dtype is float32; match
+        # the training/eval autocast dtype so generation doesn't run in slow fp32.
+        if args is not None and getattr(args, "bf16", False):
+            infer_dtype = torch.bfloat16
+        elif args is not None and getattr(args, "fp16", False):
+            infer_dtype = torch.float16
+        else:
+            infer_dtype = model.dtype
+        autocast_ctx = (
+            torch.autocast(model.device.type, dtype=infer_dtype)
+            if infer_dtype in (torch.bfloat16, torch.float16)
+            else contextlib.nullcontext()
+        )
         try:
             hypotheses: list[str] = []
-            for start in range(0, len(self._scenes), self._batch_size):
-                hypotheses.extend(
-                    transcribe_batch(
-                        model=model,
-                        processor=self._processor,
-                        scenes=self._scenes[start : start + self._batch_size],
-                        language=self._language,
-                        sample_rate=self._sample_rate,
-                        max_new_tokens=self._max_new_tokens,
-                        device=model.device,
-                        model_dtype=model.dtype,
+            with autocast_ctx:
+                for start in range(0, len(self._scenes), self._batch_size):
+                    hypotheses.extend(
+                        transcribe_batch(
+                            model=model,
+                            processor=self._processor,
+                            scenes=self._scenes[start : start + self._batch_size],
+                            language=self._language,
+                            sample_rate=self._sample_rate,
+                            max_new_tokens=self._max_new_tokens,
+                            device=model.device,
+                            model_dtype=infer_dtype,
+                        )
                     )
-                )
         finally:
             if checkpointing:
                 model.gradient_checkpointing_enable()
@@ -98,9 +113,12 @@ class BandWERCallback(TrainerCallback):
 
         Without this the first data point is whatever the first eval_steps
         interval lands on, and a run that only ever recovers toward baseline
-        reads as one that improves.
+        reads as one that improves. Skipped on checkpoint resume so step-00000
+        predictions are never overwritten by a resumed checkpoint.
         """
-        self._report(kwargs["model"], step=0, output_dir=args.output_dir)
+        if state.global_step != 0:
+            return
+        self._report(kwargs["model"], step=0, output_dir=args.output_dir, args=args)
 
     def on_evaluate(
         self,
@@ -110,12 +128,26 @@ class BandWERCallback(TrainerCallback):
         metrics: dict[str, float] | None = None,
         **kwargs: Any,
     ) -> None:
+        recorded: dict[str, float] = {}
         self._report(
             kwargs["model"],
             step=state.global_step,
-            metrics=metrics,
+            metrics=recorded,
             output_dir=args.output_dir,
+            args=args,
         )
+        if metrics is not None:
+            metrics.update(recorded)
+        # Trainer.evaluate logs metrics before invoking on_evaluate, so mirror
+        # the new eval_wer_* keys into the matching log_history record so they
+        # persist in trainer_state.json.
+        if (
+            recorded
+            and state.log_history
+            and state.log_history[-1].get("step") == state.global_step
+            and any(k.startswith("eval_") for k in state.log_history[-1])
+        ):
+            state.log_history[-1].update(recorded)
 
     def _report(
         self,
@@ -123,9 +155,10 @@ class BandWERCallback(TrainerCallback):
         step: int,
         metrics: dict[str, float] | None = None,
         output_dir: str | None = None,
+        args: TrainingArguments | None = None,
     ) -> None:
         with torch.inference_mode():
-            hypotheses = self._transcribe(model)
+            hypotheses = self._transcribe(model, args=args)
 
         errors: dict[str, int] = {}
         words: dict[str, int] = {}

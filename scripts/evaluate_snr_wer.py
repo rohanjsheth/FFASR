@@ -94,6 +94,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         )
     )
     parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
+    parser.add_argument("--revision", default=None)
     parser.add_argument(
         "--rendered-parquet",
         help=("Score frozen audio from scripts.prepare_noise_eval without resampling "
@@ -305,14 +306,18 @@ def load_model(args: argparse.Namespace) -> tuple[Any, Any, Any, Any]:
 
     if not torch.cuda.is_available():
         raise RuntimeError("SNR-band WER evaluation currently requires a CUDA GPU")
-    print(f"Loading processor and model {args.model_id!r}...")
-    processor = AutoProcessor.from_pretrained(args.model_id, cache_dir=str(args.cache_dir))
+    revision = getattr(args, "revision", None)
+    print(f"Loading processor and model {args.model_id!r}"
+          + (f" (revision={revision!r})" if revision else "") + "...")
+    processor = AutoProcessor.from_pretrained(
+        args.model_id, revision=revision, cache_dir=str(args.cache_dir)
+    )
     if int(processor.feature_extractor.sampling_rate) != args.sample_rate:
         raise ValueError("Scene rate does not match processor rate")
     device = torch.device("cuda")
     model_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     model = Qwen3ASRForConditionalGeneration.from_pretrained(
-        args.model_id, cache_dir=str(args.cache_dir), dtype=model_dtype,
+        args.model_id, revision=revision, cache_dir=str(args.cache_dir), dtype=model_dtype,
         low_cpu_mem_usage=True,
     ).to(device)
     model.eval()
@@ -500,7 +505,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"Dataset rows: speech={len(speech_ds)}, noise={len(noise_ds)}, "
         f"RIR={len(rir_ds)}"
     )
-    groups = get_groups(rir_ds)
+    groups = get_groups(rir_ds, min_rirs=1 + args.number_of_noises)
     print(f"Indexed {len(groups)} rooms.")
 
     selection_rng = np.random.default_rng(args.seed)

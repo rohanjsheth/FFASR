@@ -9,6 +9,16 @@ of Mega-ASR's Table 2 (arXiv 2605.19833).
 Licensing: the `_real` sets are CC BY-NC-SA 2.0 and citable for non-commercial
 research. The `_simu` sets derive from WSJ0, which is LDC-licensed -- score them
 only if you hold that licence.
+
+Provenance of the audio we scored (2026-09-12 run, `results/distill_run/chime4/`):
+not LDC. It is an unofficial Hugging Face mirror,
+https://huggingface.co/datasets/Prummn/chime4/resolve/main/CHiME4.tar
+(11,056,834,560 bytes, LFS sha256 46c7e669578e8f01c1e3ac151b9ee9c852cbe512e3473ed24f9eefecb9b4c9cd,
+uploaded 2025-12-21, labelled MIT, which is not the data's actual licence). It was
+identified after the fact by an exact byte-size match with `fetch_chime4.log`; the
+original download command was lost with the session transcript. The tar includes
+`data/WSJ0/`, so the `_simu` numbers were produced without an LDC licence -- keep
+them out of anything public, and credit the mirror when reporting the `_real` arm.
 """
 
 from __future__ import annotations
