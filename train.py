@@ -16,7 +16,7 @@ from transformers import (
 from transformers.trainer_utils import get_last_checkpoint
 
 from data_utils.SceneDataset import SceneDataset
-from data_utils.data_utils import audio_duration_seconds
+from data_utils.data_utils import audio_duration_seconds, render_clean_scene
 from data_utils.data_collator import Qwen3ASRDataCollator
 from data_utils.room_folds import FOLDS
 from training_utils.distill_trainer import DistillTrainer
@@ -40,6 +40,73 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def load_config(path: Path) -> dict[str, Any]:
     with path.open("rb") as config_file:
         return tomllib.load(config_file)
+
+
+class CleanSceneListDataset:
+    """Deterministic clean-audio view over a speech parquet for callback evaluation."""
+
+    def __init__(self, speech_ds: Dataset, sample_rate: int) -> None:
+        self._speech_ds = speech_ds
+        self._sample_rate = sample_rate
+
+    def __len__(self) -> int:
+        return len(self._speech_ds)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        scene = render_clean_scene(idx, self._speech_ds, self._sample_rate)
+        row = self._speech_ds[idx]
+        if "domain" in row and row["domain"] is not None:
+            scene["metadata"]["domain"] = str(row["domain"])
+        return scene
+
+
+def load_clean_parquet(
+    parquet_pattern: str,
+    text_column: str,
+    min_seconds: float,
+    max_chars: int,
+    cache_dir: str,
+) -> Dataset:
+    speech_ds = load_dataset(
+        "parquet",
+        data_files=parquet_pattern,
+        split="train",
+        cache_dir=cache_dir,
+    ).cast_column("audio", Audio(decode=False))
+    if text_column != "text" and text_column in speech_ds.column_names:
+        speech_ds = speech_ds.rename_column(text_column, "text")
+
+    def keep(audio: dict[str, Any], text: str) -> bool:
+        if audio_duration_seconds(audio) < min_seconds:
+            return False
+        return bool(text) and len(text) <= max_chars and "\t" not in text and "\n" not in text
+
+    return speech_ds.filter(keep, input_columns=["audio", "text"], num_proc=8)
+
+
+def conversational_cache_path(
+    cache_dir: str,
+    parquet_path: str,
+    sample_rate: int,
+    seed: int,
+    num_examples: int,
+    text_column: str = "text_normalized",
+    min_duration_seconds: float = 0.2,
+    max_transcript_chars: int = 1000,
+) -> Path:
+    # Every input that changes which clips or which text get cached belongs here,
+    # or editing it silently reuses the stale scenes.
+    payload = {
+        "conversational_validation_parquet": parquet_path,
+        "sample_rate": sample_rate,
+        "seed": seed,
+        "num_examples": num_examples,
+        "text_column": text_column,
+        "min_duration_seconds": min_duration_seconds,
+        "max_transcript_chars": max_transcript_chars,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    return Path(cache_dir) / f"conv-val-seed{seed}-n{num_examples}-{digest}.npz"
 
 
 def load_speech_splits(
@@ -230,10 +297,51 @@ def train(config: dict[str, Any], fold: int) -> None:
     )
     noise_ds = load_noise(dataset_config, cache_dir)
     train_rir_ds, validation_rir_ds = load_rir_folds(dataset_config, fold, cache_dir)
+
+    clean_anchor_ds = None
+    clean_anchor_parquet = dataset_config.get("clean_anchor_parquet")
+    if clean_anchor_parquet:
+        clean_anchor_ds = load_clean_parquet(
+            parquet_pattern=clean_anchor_parquet,
+            text_column=dataset_config["text_column"],
+            min_seconds=dataset_config.get("clean_anchor_min_duration_seconds", 0.5),
+            max_chars=dataset_config.get("max_transcript_chars", 1000),
+            cache_dir=cache_dir,
+        )
+
+    conv_val_dataset = None
+    conv_val_cache = None
+    conv_val_examples = int(validation_config.get("conversational_wer_examples", 0))
+    conv_val_parquet = dataset_config.get("conversational_validation_parquet")
+    if conv_val_parquet and conv_val_examples > 0:
+        conv_raw_ds = load_clean_parquet(
+            parquet_pattern=conv_val_parquet,
+            text_column=dataset_config["text_column"],
+            min_seconds=dataset_config.get("conversational_val_min_duration_seconds", 0.2),
+            max_chars=dataset_config.get("max_transcript_chars", 1000),
+            cache_dir=cache_dir,
+        )
+        conv_raw_ds = conv_raw_ds.shuffle(seed=validation_config["seed"]).select(
+            range(min(conv_val_examples, len(conv_raw_ds)))
+        )
+        conv_val_dataset = CleanSceneListDataset(conv_raw_ds, sample_rate)
+        conv_val_cache = conversational_cache_path(
+            cache_dir=cache_dir,
+            parquet_path=conv_val_parquet,
+            sample_rate=sample_rate,
+            seed=validation_config["seed"],
+            num_examples=len(conv_val_dataset),
+            text_column=dataset_config["text_column"],
+            min_duration_seconds=dataset_config.get("conversational_val_min_duration_seconds", 0.2),
+            max_transcript_chars=dataset_config.get("max_transcript_chars", 1000),
+        )
+
     print(
         f"Dataset rows: training speech={len(train_speech_ds)}, "
         f"validation speech={len(validation_speech_ds)}, noise={len(noise_ds)}, "
         f"training RIRs={len(train_rir_ds)}, validation RIRs={len(validation_rir_ds)}"
+        + (f", clean anchors={len(clean_anchor_ds)}" if clean_anchor_ds is not None else "")
+        + (f", conv val={len(conv_val_dataset)}" if conv_val_dataset is not None else "")
     )
 
     processor = AutoProcessor.from_pretrained(model_config["model_id"], cache_dir=cache_dir)
@@ -260,6 +368,8 @@ def train(config: dict[str, Any], fold: int) -> None:
         full_noise_offset=scene_config.get("full_noise_offset", False),
         moving_probability=scene_config.get("moving_probability", 0.0),
         clamp_intermittent_noise=scene_config.get("clamp_intermittent_noise", False),
+        clean_anchor_ds=clean_anchor_ds,
+        clean_anchor_probability=scene_config.get("clean_anchor_probability", 0.0),
     )
     validation_dataset = SceneDataset(
         speech_ds=validation_speech_ds,
@@ -301,6 +411,9 @@ def train(config: dict[str, Any], fold: int) -> None:
                     scene_config=scene_config,
                     validation_config=validation_config,
                 ),
+                conversational_dataset=conv_val_dataset,
+                conversational_num_examples=conv_val_examples,
+                conversational_scene_cache=conv_val_cache,
             ),
         ],
     }

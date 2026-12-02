@@ -41,6 +41,7 @@ ENVIRONMENTS = ("bus", "caf", "ped", "str")
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-id", required=True)
+    parser.add_argument("--revision", default=None)
     parser.add_argument("--root", type=Path, default=Path("/root/chime4/CHiME4/data"))
     parser.add_argument("--set", default="et05", choices=("et05", "dt05"))
     parser.add_argument("--arms", nargs="*", default=["real", "simu"])
@@ -48,6 +49,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sample-rate", type=int, default=16_000)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--num-beams", type=int, default=1)
+    parser.add_argument("--no-repeat-ngram-size", type=int, default=0)
     parser.add_argument("--cache-dir", type=Path, default=Path(".hf_cache"))
     parser.add_argument("--output", type=Path, required=True)
     return parser.parse_args(argv)
@@ -76,9 +79,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             rows += collect(args.root, args.set, arm, environment)
     print(f"scoring {len(rows)} clips ({args.set}, arms={args.arms}) with {args.model_id}", flush=True)
 
-    processor = AutoProcessor.from_pretrained(args.model_id, cache_dir=str(args.cache_dir))
+    processor = AutoProcessor.from_pretrained(
+        args.model_id, revision=args.revision, cache_dir=str(args.cache_dir)
+    )
     model = Qwen3ASRForConditionalGeneration.from_pretrained(
-        args.model_id, cache_dir=str(args.cache_dir), dtype=torch.bfloat16, low_cpu_mem_usage=True
+        args.model_id, revision=args.revision, cache_dir=str(args.cache_dir),
+        dtype=torch.bfloat16, low_cpu_mem_usage=True
     ).eval().cuda()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -99,6 +105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 model=model, processor=processor, scenes=scenes, language=args.language,
                 sample_rate=args.sample_rate, max_new_tokens=args.max_new_tokens,
                 device="cuda", model_dtype=torch.bfloat16,
+                num_beams=args.num_beams, no_repeat_ngram_size=args.no_repeat_ngram_size,
             )
 
             for row, result in zip(batch, results, strict=True):

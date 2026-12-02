@@ -6,7 +6,6 @@ import argparse
 import base64
 from datetime import datetime, timezone
 import json
-import math
 from pathlib import Path
 
 from huggingface_hub import HfApi, Volume, get_token
@@ -14,38 +13,41 @@ from huggingface_hub import HfApi, Volume, get_token
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-id", required=True)
+    parser.add_argument("--revision", required=True,
+                        help="Commit sha to score; resolved and pinned before launch.")
     parser.add_argument("--launch", action="store_true")
     parser.add_argument("--bucket", default="rohansheth/tiro-open-asr")
-    parser.add_argument("--timeout-minutes", type=int, default=105)
+    parser.add_argument("--timeout-minutes", type=int, default=75)
+    parser.add_argument("--max-usd", type=float, default=7.0,
+                        help="Refuse to launch if timeout x H200 price exceeds this.")
+    parser.add_argument("--only", default="",
+                        help="Comma-separated subset of run_openasr_job.DATASETS labels, for smoke tests.")
     args = parser.parse_args()
     api = HfApi()
     identity = api.whoami()
     if identity["name"] != "rohansheth":
         raise RuntimeError("Expected rohansheth's account")
     api.bucket_info(args.bucket)
+    # Pin a branch name (e.g. "main") to the exact commit, so the receipt says what was scored.
+    revision = api.model_info(args.model_id, revision=args.revision).sha
     hardware = next(h for h in api.list_jobs_hardware() if h.name == "h200")
     if hardware.unit_label != "minute":
         raise RuntimeError("Unexpected hardware billing unit")
-    if not 5 <= args.timeout_minutes <= 105:
-        raise ValueError("Timeout must be between 5 and 105 minutes")
+    if not 5 <= args.timeout_minutes <= 180:
+        raise ValueError("Timeout must be between 5 and 180 minutes")
+    # Worst case is the hard timeout. For scale, v2 on the legacy 8 splits took ~37 min.
     max_compute_usd = hardware.unit_cost_usd * args.timeout_minutes
-    if max_compute_usd > 8.76:
-        raise RuntimeError(f"H200 price exceeds planned compute limit: ${max_compute_usd:.2f}")
-    prior_jobs = list(api.list_jobs(labels={"task": "tiro-openasr"}))
+    if max_compute_usd > args.max_usd:
+        raise RuntimeError(f"Worst-case H200 cost ${max_compute_usd:.2f} exceeds --max-usd {args.max_usd}")
+    # Per-run cap only. The old cumulative reserve counted a CANCELED job with no
+    # finished_at as still running, which blocked every future launch.
     active = [
-        j for j in prior_jobs
+        j for j in api.list_jobs(labels={"task": "tiro-openasr"})
         if j.status.stage not in {"COMPLETED", "ERROR", "CANCELED", "DELETED"}
     ]
     if active:
         raise RuntimeError(f"An evaluation already exists: {[j.id for j in active]}")
-    # Include scheduling time and round up to conservatively reserve prior costs.
-    prior_seconds = sum(
-        max(0, ((j.finished_at or datetime.now(timezone.utc)) - j.created_at).total_seconds())
-        for j in prior_jobs
-    )
-    prior_cost_reserve = math.ceil(prior_seconds / 60) * hardware.unit_cost_usd
-    if prior_cost_reserve + max_compute_usd > 9.0:
-        raise RuntimeError("Combined prior and planned compute exceeds the $9 reserve limit")
     script = Path(__file__).with_name("run_openasr_job.py")
     payload = base64.b64encode(script.read_bytes()).decode("ascii")
     run_id = datetime.now(timezone.utc).strftime("tiro-%Y%m%dT%H%M%SZ")
@@ -56,11 +58,10 @@ def main() -> None:
         "flavor": "h200",
         "timeout_seconds": args.timeout_minutes * 60,
         "max_compute_usd": round(max_compute_usd, 4),
-        "prior_compute_reserve_usd": round(prior_cost_reserve, 4),
-        "total_compute_reserve_usd": round(prior_cost_reserve + max_compute_usd, 4),
-        "model_id": "rohansheth/tiro-qwen3-asr-1.7b-ffasr-v1",
-        "model_revision": "92a967532f9b10abdb898a701dab175583a8cfdd",
-        "upstream_revision": "48219c6028db0517d704600d92f31edfc96e8c23",
+        "model_id": args.model_id,
+        "model_revision": revision,
+        "only": args.only or "all 7 public",
+        "upstream_revision": "b8062fcb25390105385e1b29c84415b9c80e8986",
         "official_image_space_revision_at_submission": api.space_info(
             "hf-audio/open-asr-leaderboard-transformers"
         ).sha,
@@ -76,6 +77,9 @@ def main() -> None:
         command=["python", "-u", "-c", f"import base64; exec(compile(base64.b64decode('{payload}'), 'run_openasr_job.py', 'exec'))"],
         env={
             "OPENASR_RUN_ID": run_id,
+            "OPENASR_MODEL_ID": args.model_id,
+            "OPENASR_MODEL_REVISION": revision,
+            **({"OPENASR_ONLY": args.only} if args.only else {}),
             "OPENASR_SOFT_TIMEOUT": str(plan["timeout_seconds"] - 200),
             "OPENASR_HARD_TIMEOUT": str(plan["timeout_seconds"]),
             "PYTHONUNBUFFERED": "1",

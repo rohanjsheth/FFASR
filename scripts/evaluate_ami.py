@@ -89,6 +89,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--sample-rate", type=int, default=16_000)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--max-new-tokens", type=int, default=256)
+    parser.add_argument("--num-beams", type=int, default=1)
+    parser.add_argument("--no-repeat-ngram-size", type=int, default=0)
     parser.add_argument("--cache-dir", type=Path, default=Path(".hf_cache"))
     parser.add_argument("--output-dir", type=Path, default=Path("results/ami"))
     return parser.parse_args(argv)
@@ -198,6 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 scenes=batch_scenes(rows, args.sample_rate),
                 language=args.language, sample_rate=args.sample_rate,
                 max_new_tokens=args.max_new_tokens, device=device, model_dtype=model_dtype,
+                num_beams=args.num_beams, no_repeat_ngram_size=args.no_repeat_ngram_size,
             )
             for row, result in zip(rows, scored, strict=True):
                 hypothesis = result["hypothesis"]

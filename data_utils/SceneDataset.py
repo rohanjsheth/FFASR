@@ -30,11 +30,26 @@ class SceneDataset(Dataset):
         full_noise_offset: bool = False,
         moving_probability: float = 0.0,
         clamp_intermittent_noise: bool = False,
+        clean_anchor_ds: HFDataset | None = None,
+        clean_anchor_probability: float = 0.0,
     ) -> None:
         if teacher_mode not in ("dry", "reverb"):
             raise ValueError(f"Unknown teacher_mode {teacher_mode!r}; expected 'dry' or 'reverb'")
         if not 0.0 <= moving_probability <= 1.0:
             raise ValueError(f"moving_probability must be in [0, 1], got {moving_probability}")
+        if not 0.0 <= clean_anchor_probability <= 1.0:
+            raise ValueError(
+                f"clean_anchor_probability must be in [0, 1], got {clean_anchor_probability}"
+            )
+        if clean_probability + clean_anchor_probability > 1.0:
+            raise ValueError(
+                f"clean_probability ({clean_probability}) + clean_anchor_probability "
+                f"({clean_anchor_probability}) must be <= 1.0"
+            )
+        if clean_anchor_probability > 0.0 and (clean_anchor_ds is None or len(clean_anchor_ds) == 0):
+            raise ValueError(
+                "clean_anchor_ds must be a non-empty dataset when clean_anchor_probability > 0"
+            )
 
         self._speech_ds = speech_ds
         self._noise_ds = noise_ds
@@ -55,6 +70,8 @@ class SceneDataset(Dataset):
         self._full_noise_offset = full_noise_offset
         self._moving_probability = moving_probability
         self._clamp_intermittent_noise = clamp_intermittent_noise
+        self._clean_anchor_ds = clean_anchor_ds
+        self._clean_anchor_probability = clean_anchor_probability
 
     def __len__(self) -> int:
         return len(self._speech_ds)
@@ -63,8 +80,19 @@ class SceneDataset(Dataset):
         seed = np.random.SeedSequence([self._base_seed, self._epoch, idx])
         rng = np.random.default_rng(seed)
 
-        if rng.random() < self._clean_probability:
+        draw = rng.random()
+        if draw < self._clean_probability:
             scene = render_clean_scene(idx, self._speech_ds, self._sample_rate)
+            if self._teacher:
+                scene["teacher_audio"] = scene["audio"]
+            return scene
+
+        if draw < self._clean_probability + self._clean_anchor_probability:
+            assert self._clean_anchor_ds is not None
+            anchor_idx = int(rng.integers(len(self._clean_anchor_ds)))
+            scene = render_clean_scene(anchor_idx, self._clean_anchor_ds, self._sample_rate)
+            scene["metadata"]["info"] = "clean_anchor"
+            scene["metadata"]["anchor_index"] = anchor_idx
             if self._teacher:
                 scene["teacher_audio"] = scene["audio"]
             return scene

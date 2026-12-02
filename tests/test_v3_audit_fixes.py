@@ -34,10 +34,22 @@ from data_utils.data_utils import (
 )
 from data_utils.SceneDataset import SceneDataset
 from eval_utils.transcribe import transcribe_batch, transcribe_with_scores
-from scripts import build_speech_mix, evaluate_snr_wer, ingest_acoustic_rooms
+from scripts import (
+    build_clean_anchors,
+    build_speech_mix,
+    evaluate_ami,
+    evaluate_chime4,
+    evaluate_noizeus,
+    evaluate_snr_wer,
+    evaluate_treble10_speech,
+    evaluate_vitw_bench,
+    evaluate_voices,
+    ingest_acoustic_rooms,
+    interpolate_weights,
+)
 from scripts.noise_eval_io import wav_bytes
 from training_utils.distill_trainer import DistillTrainer
-from training_utils.wer_callback import BandWERCallback
+from training_utils.wer_callback import BandWERCallback, conversational_drift_metrics
 
 SR = 8000
 
@@ -527,3 +539,239 @@ def test_ingest_default_float_eval_revision_and_train_v3_config() -> None:
     assert "overlap_probability" not in v3["scene"]
     assert v3["scene"]["moving_probability"] > 0.0
     assert len(v3["scene"]["snr_bands"]) == 3
+
+    v4 = train_module.load_config(Path("configs/train_v4.toml"))
+    assert v4["model"]["model_id"] == "Musci-research/Musci-ASR-qwen-1019-hf"
+    assert v4["objective"]["teacher_mode"] == "dry"
+    assert v4["datasets"]["clean_anchor_parquet"]
+    assert v4["datasets"]["conversational_validation_parquet"]
+    assert v4["scene"]["clean_anchor_probability"] > 0.0
+    assert v4["scene"]["clean_probability"] + v4["scene"]["clean_anchor_probability"] <= 1.0
+    assert v4["validation"]["conversational_wer_examples"] > 0
+
+
+def test_interpolate_weights_and_eval_beam_flags() -> None:
+    base = {
+        "model.audio_tower.w": torch.zeros(4, dtype=torch.bfloat16),
+        "model.multi_modal_projector.b": torch.ones(4, dtype=torch.bfloat16),
+        "model.decoder.w": torch.full((4,), 2.0, dtype=torch.bfloat16),
+    }
+    tuned = {
+        "model.audio_tower.w": torch.full((4,), 10.0, dtype=torch.bfloat16),
+        "model.multi_modal_projector.b": torch.full((4,), 5.0, dtype=torch.bfloat16),
+        "model.decoder.w": torch.full((4,), 2.0, dtype=torch.bfloat16),
+    }
+    blended, stats = interpolate_weights.interpolate_state_dicts(base, tuned, alpha=0.7)
+    assert torch.allclose(blended["model.audio_tower.w"].float(), torch.full((4,), 7.0), atol=0.1)
+    assert torch.allclose(blended["model.multi_modal_projector.b"].float(), torch.full((4,), 3.8), atol=0.1)
+    assert torch.equal(blended["model.decoder.w"], base["model.decoder.w"])
+    assert stats["max_non_prefix_diff"] == 0.0
+    assert stats["delta_l2:model.audio_tower."] > 0.0
+
+    with pytest.raises(ValueError, match="alpha"):
+        interpolate_weights.interpolate_state_dicts(base, tuned, alpha=1.5)
+
+    # All 6 external eval scripts accept --num-beams, --no-repeat-ngram-size, and --revision.
+    for mod, extra in (
+        (evaluate_voices, ["--model-id", "m", "--output", "o.jsonl"]),
+        (evaluate_vitw_bench, ["--model-id", "m", "--output", "o.jsonl"]),
+        (evaluate_treble10_speech, ["--model-id", "m", "--output", "o.jsonl"]),
+        (evaluate_chime4, ["--model-id", "m", "--output", "o.jsonl"]),
+        (evaluate_noizeus, ["--model-id", "m", "--output", "o.jsonl"]),
+        (evaluate_ami, ["--model-id", "m", "--ami-parquet", "a.parquet"]),
+    ):
+        parsed = mod.parse_args([*extra, "--revision", "rev1", "--num-beams", "3", "--no-repeat-ngram-size", "8"])
+        assert parsed.revision == "rev1"
+        assert parsed.num_beams == 3
+        assert parsed.no_repeat_ngram_size == 8
+
+
+def test_transcribe_with_scores_beam_search_path() -> None:
+    class _FakeInputs(dict):
+        def to(self, device: Any, dtype: Any) -> "_FakeInputs":
+            return self
+
+    class _FakeProcessor:
+        def apply_transcription_request(self, **kwargs: Any) -> _FakeInputs:
+            return _FakeInputs({"input_ids": torch.tensor([[1, 2]])})
+
+        def batch_decode(self, ids: Any, **kwargs: Any) -> list[str]:
+            return ["beam output"]
+
+        def extract_transcription(self, text: str) -> str:
+            return text
+
+    class _FakeModel:
+        generation_config = SimpleNamespace(eos_token_id=9, pad_token_id=0)
+
+        def __init__(self) -> None:
+            self.last_gen_kwargs: dict[str, Any] = {}
+
+        def generate(self, **kwargs: Any) -> Any:
+            self.last_gen_kwargs = dict(kwargs)
+            return SimpleNamespace(sequences=torch.tensor([[1, 2, 5, 6, 9, 0]]))
+
+    model = _FakeModel()
+    res = transcribe_with_scores(
+        model,
+        _FakeProcessor(),
+        [{"audio": np.zeros(100, dtype=np.float32)}],
+        "English",
+        16000,
+        16,
+        torch.device("cpu"),
+        torch.float32,
+        num_beams=3,
+        no_repeat_ngram_size=8,
+    )
+    assert "output_scores" not in model.last_gen_kwargs
+    assert model.last_gen_kwargs["num_beams"] == 3
+    assert model.last_gen_kwargs["no_repeat_ngram_size"] == 8
+    assert res[0]["hypothesis"] == "beam output"
+    assert res[0]["tokens"] == 3  # tokens 5, 6, 9 (stops at EOS)
+    assert res[0]["mean_entropy"] == 0.0
+
+
+def test_clean_anchor_pool_and_license_guardrail() -> None:
+    speech, noises, rirs = _make_datasets(n_speech=4, n_noise=3, n_rirs=4)
+    anchors = Dataset.from_list(
+        [
+            {"audio": _wav_record(np.full(SR // 2, 0.05, dtype=np.float32)), "id": "a0", "text": "Yeah, okay."},
+            {"audio": _wav_record(np.full(SR // 2, 0.08, dtype=np.float32)), "id": "a1", "text": "You know, right."},
+        ]
+    )
+    ds = SceneDataset(
+        speech_ds=speech,
+        noise_ds=noises,
+        rir_ds=rirs,
+        base_seed=0,
+        sample_rate=SR,
+        clean_probability=0.0,
+        clean_anchor_ds=anchors,
+        clean_anchor_probability=1.0,
+        teacher=True,
+        teacher_mode="dry",
+    )
+    item = ds[0]
+    assert item["metadata"]["info"] == "clean_anchor"
+    assert item["text"] in {"Yeah, okay.", "You know, right."}
+    np.testing.assert_allclose(item["teacher_audio"], item["audio"])
+
+    with pytest.raises(ValueError, match="clean_anchor_ds"):
+        SceneDataset(
+            speech_ds=speech, noise_ds=noises, rir_ds=rirs, base_seed=0, sample_rate=SR,
+            clean_anchor_probability=0.2,
+        )
+    with pytest.raises(ValueError, match="<= 1.0"):
+        SceneDataset(
+            speech_ds=speech, noise_ds=noises, rir_ds=rirs, base_seed=0, sample_rate=SR,
+            clean_probability=0.6, clean_anchor_ds=anchors, clean_anchor_probability=0.5,
+        )
+
+    # License guardrail in build_clean_anchors.
+    for ok in ("CC0", "CC-BY-4.0", "https://creativecommons.org/licenses/by/4.0/", "Public Domain"):
+        assert build_clean_anchors.is_permissive_license(ok) is True
+    for bad in (
+        "CC-BY-SA-4.0",
+        "https://creativecommons.org/licenses/by-sa/4.0/",
+        "CC-BY-NC-4.0",
+        "CC-BY-ND-4.0",
+        "Non-Commercial",
+        "",
+        None,
+    ):
+        assert build_clean_anchors.is_permissive_license(bad) is False
+
+    # SPGISpeech val is disallowed in training sources, allowed in val sources.
+    with pytest.raises(ValueError, match="disallowed"):
+        build_clean_anchors.parse_source_specs(["spgispeech_val:256"], build_clean_anchors.TRAIN_SOURCES)
+    assert build_clean_anchors.parse_source_specs(
+        ["spgispeech_val:256", "ami_ihm_val:256"], build_clean_anchors.VAL_SOURCES
+    ) == [("spgispeech_val", 256), ("ami_ihm_val", 256)]
+
+
+def test_conversational_drift_metrics_and_callback_logging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refs = ["Yeah, okay.", "we want to support our partners"]
+    hyps = [
+        "you have to call a new class now",  # 8 words vs 2 ref words -> bleed
+        "we want you know to support our our partners",  # 1 "you know" + 1 stutter
+    ]
+    m = conversational_drift_metrics(refs, hyps)
+    assert m["wer"] > 0.0
+    assert m["you_know_per_1k_words"] == pytest.approx(1000.0 * 1 / 8)
+    assert m["adj_repeat_per_1k_words"] == pytest.approx(1000.0 * 1 / 8)
+    assert m["short_clip_len_ratio"] == pytest.approx(8.0 / 2.0)
+
+    ff_scenes = [
+        {"audio": np.zeros(SR, dtype=np.float32), "text": "hello world", "metadata": {"final_snr_db": 5.0}}
+    ]
+    conv_scenes = [
+        {"audio": np.zeros(SR, dtype=np.float32), "text": refs[0], "metadata": {"info": "clean", "domain": "ami_ihm_val"}},
+        {"audio": np.zeros(SR, dtype=np.float32), "text": refs[1], "metadata": {"info": "clean", "domain": "spgispeech_val"}},
+    ]
+    cb = BandWERCallback(
+        dataset=ff_scenes,
+        processor=None,
+        language="English",
+        sample_rate=SR,
+        num_examples=1,
+        batch_size=2,
+        max_new_tokens=16,
+        conversational_dataset=conv_scenes,
+        conversational_num_examples=2,
+    )
+    monkeypatch.setattr(cb, "_transcribe", lambda model, args=None: ["hello world"])
+    monkeypatch.setattr(cb, "_transcribe_scenes", lambda model, scenes, args=None: hyps)
+
+    args = TrainingArguments(output_dir=str(tmp_path / "run"), use_cpu=True, report_to="none")
+    state = TrainerState(global_step=300, log_history=[{"eval_loss": 0.25, "step": 300}])
+    recorded: dict[str, float] = {}
+    cb.on_evaluate(args, state, TrainerControl(), metrics=recorded, model=object())
+
+    assert "eval_wer_conv_clean" in recorded
+    assert "eval_wer_conv_ami_ihm_val" in recorded
+    assert "eval_wer_conv_spgispeech_val" in recorded
+    assert recorded["eval_conv_you_know_per_1k"] == pytest.approx(1000.0 / 8.0)
+    assert recorded["eval_conv_adj_repeat_per_1k"] == pytest.approx(1000.0 / 8.0)
+    assert recorded["eval_conv_short_clip_len_ratio"] == pytest.approx(4.0)
+    assert state.log_history[-1]["eval_wer_conv_clean"] == recorded["eval_wer_conv_clean"]
+    assert (tmp_path / "run" / "band_wer" / "conv-step-00300.jsonl").exists()
+
+
+def test_conversational_cache_key_tracks_text_and_filters(tmp_path):
+    # train_module is loaded from file at the top of this module.
+
+    base = dict(cache_dir=str(tmp_path), parquet_path="/x.parquet", sample_rate=16000, seed=43, num_examples=8)
+    default = train_module.conversational_cache_path(**base)
+    assert train_module.conversational_cache_path(**base, text_column="text") != default
+    assert train_module.conversational_cache_path(**base, min_duration_seconds=1.0) != default
+    assert train_module.conversational_cache_path(**base, max_transcript_chars=50) != default
+
+
+def test_anchor_builder_refuses_zero_row_source(monkeypatch, tmp_path):
+    class EmptyStream:
+        def cast_column(self, *_args, **_kwargs):
+            return self
+
+        def shuffle(self, **_kwargs):
+            return self
+
+        def __iter__(self):
+            return iter([])
+
+    monkeypatch.setattr(build_clean_anchors, "load_dataset", lambda *a, **k: EmptyStream())
+    rows = build_clean_anchors.iter_source_rows(
+        [("ami_ihm", 10)],
+        build_clean_anchors.TRAIN_SOURCES,
+        sample_rate=16000,
+        min_duration_seconds=0.5,
+        max_duration_seconds=30.0,
+        max_transcript_chars=1000,
+        cache_dir=tmp_path,
+        shuffle_buffer=100,
+    )
+    with pytest.raises(RuntimeError, match="zero rows"):
+        list(rows)
+    assert "peoples_speech" not in build_clean_anchors.TRAIN_SOURCES

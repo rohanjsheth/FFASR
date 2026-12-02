@@ -16,25 +16,25 @@ import time
 import urllib.request
 
 
-UPSTREAM_REVISION = "48219c6028db0517d704600d92f31edfc96e8c23"
-# Override to score a baseline in the same image; revision "" means default branch.
-MODEL_ID = os.environ.get("OPENASR_MODEL_ID", "rohansheth/tiro-qwen3-asr-1.7b-v2")
-MODEL_REVISION = (
-    os.environ.get("OPENASR_MODEL_REVISION")
-    or "d81d6f28a554e5af8f03218b442918fc1456f31a"
-)
+# 2026-11-26 main: the leaderboard's current 7-split "public" family (with URGENT2024).
+# The old 48219c6 pin scored the legacy 8-split table, which is not what the board
+# ranks today, so v1/v2 numbers from it are not comparable to Musci's 5.15.
+UPSTREAM_REVISION = "b8062fcb25390105385e1b29c84415b9c80e8986"
+# Both required, so a run can never silently score a default checkpoint.
+MODEL_ID = os.environ["OPENASR_MODEL_ID"]
+MODEL_REVISION = os.environ["OPENASR_MODEL_REVISION"]
 DEFAULT_DATASET = "hf-audio/open-asr-leaderboard"
-# Same eight public English splits as transformers/submit_jobs_qwen3asr.sh.
-# Order the smaller sets first so a timeout preserves useful completed results.
+# The seven "public" datasets in transformers/submit_jobs_qwen3asr.sh, i.e. the ones
+# normalizer.eval_utils scores into the leaderboard's public mean. Smaller sets first
+# so a timeout still leaves useful completed results.
 DATASETS = [
-    ("librispeech-clean", DEFAULT_DATASET, "librispeech", "test.clean"),
-    ("librispeech-other", DEFAULT_DATASET, "librispeech", "test.other"),
     ("voxpopuli", DEFAULT_DATASET, "voxpopuli_cleaned_aa", "test"),
     ("ami", DEFAULT_DATASET, "ami_cleaned", "test"),
-    ("gigaspeech", DEFAULT_DATASET, "gigaspeech_cleaned", "test"),
-    ("earnings22", "ArtificialAnalysis/Earnings22-Cleaned-AA-chunked", "", "test"),
-    ("spgispeech", DEFAULT_DATASET, "spgispeech", "test"),
     ("monsoon", "VoiceArena/Monsoon_en_IN_test", "", "test"),
+    ("earnings22", "ArtificialAnalysis/Earnings22-Cleaned-AA-chunked", "", "test"),
+    ("gigaspeech", DEFAULT_DATASET, "gigaspeech_cleaned", "test"),
+    ("spgispeech", DEFAULT_DATASET, "spgispeech", "test"),
+    ("urgent2024", DEFAULT_DATASET, "urgent2024", "test"),
 ]
 
 _only = os.environ.get("OPENASR_ONLY")
@@ -85,6 +85,9 @@ def main() -> int:
     runner = upstream / "transformers" / "run_eval.py"
     os.environ["PYTHONPATH"] = str(upstream)
     os.environ["PYTHONUNBUFFERED"] = "1"
+    # Upstream scoring exhausts pthread_create on high-core boxes otherwise.
+    for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[var] = "1"
 
     versions = {}
     for package in ("torch", "transformers", "datasets", "huggingface_hub", "kaldialign"):
@@ -164,11 +167,12 @@ def main() -> int:
         print("COMPLETE_DATASET", label, flush=True)
 
     if list(manifests.glob("*.jsonl")) and deadline - time.monotonic() > 10:
+        # Keep the leaderboard's own composite and the raw per-dataset results;
+        # the summary table it prints goes to scores.log.
         scoring = (
             "import json, sys; from normalizer.eval_utils import score_results; "
-            "_, datasets = score_results(sys.argv[1], sys.argv[2], families=['public']); "
-            "means = {sys.argv[2]: sum(v['wer'] for v in datasets.values()) / len(datasets)}; "
-            "open(sys.argv[3], 'w').write(json.dumps({'mean_wer':dict(means), 'datasets':datasets}, indent=2))"
+            "composite, results = score_results(sys.argv[1], sys.argv[2], families=['public'], num_workers=1); "
+            "open(sys.argv[3], 'w').write(json.dumps({'composite_wer': composite, 'results': results}, indent=2, default=str))"
         )
         status["scoring_returncode"] = run_logged(
             [sys.executable, "-u", "-c", scoring, str(manifests), MODEL_ID, str(output / "scores.json")],

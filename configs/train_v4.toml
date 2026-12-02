@@ -1,0 +1,103 @@
+# Tiro v4 training config: dry-teacher q_c KL on Musci-ASR + clean conversational KL anchors.
+#
+# Built directly from the Tiro v3 error analysis (docs/v3-analysis-and-v4-plan.md):
+# - v3 cut URGENT2024 by -1.15 pp (10.49 -> 9.34) and Earnings22 by -0.15 pp,
+#   but training exclusively on fluent read speech erased Musci's encoder-level
+#   disfluency suppression on SPGISpeech (+1.10 pp, 96% insertions) and quiet
+#   headset-bleed rejection on AMI short clips (+0.83 pp).
+# - v4 adds 15% clean-to-clean KL anchors from Apache-2.0-compatible spontaneous
+#   conversational corpora (AMI-IHM train CC BY 4.0, VoxPopuli train CC0) built via
+#   `scripts/build_clean_anchors.py`, with text replaced by frozen Musci's own
+#   transcripts (`scripts/pseudo_label_anchors.py`) so the KL runs along the
+#   disfluency-free path we want to keep.
+# - Everything else (SNR bands, moving rooms, dry teacher, LR, epochs) is v3's,
+#   so v4 - v3 isolates the anchor change.
+# - Validation adds a clean conversational dev slice (AMI-IHM val + VoxPopuli val
+#   + optional eval-only SPGISpeech val; NEVER test splits). Diagnosis only, not
+#   checkpoint selection: read the per-domain you_know/1k, adj_repeat/1k and
+#   short-clip length ratio against step 0 (untouched Musci).
+
+[model]
+model_id = "Musci-research/Musci-ASR-qwen-1019-hf"
+load_dtype = "float32"
+
+[datasets]
+# Sharded after build: one 98 GB parquet OOM'd the datasets conversion on v3.
+speech_train_parquet = "/root/data/speech_mix_shards/*.parquet"
+speech_validation_parquet = "/root/data/speech_dev.parquet"
+clean_anchor_parquet = "/root/data/clean_anchors.parquet"
+clean_anchor_min_duration_seconds = 0.5
+conversational_validation_parquet = "/root/data/conv_dev.parquet"
+text_column = "text_normalized"
+min_duration_seconds = 2.0
+max_transcript_chars = 1000
+noise_id = "bilguun/musan-noise"
+noise_split = "train"
+rir_parquet = "https://huggingface.co/datasets/treble-technologies/Treble10-RIR/resolve/main/data/rir_mono-00000-of-00001.parquet"
+train_rir_parquet = "hf://datasets/rohansheth/AcousticRooms/acoustic_rooms_r20.parquet"
+
+[paths]
+cache_dir = ".hf_cache"
+output_root = "outputs_v4"
+
+[scene]
+sample_rate = 16000
+language = "English"
+base_seed = 42
+number_of_noises = 2
+# 10% read clean + 15% conversational clean-to-clean KL anchor + 75% far-field noisy.
+# Read clean kept at 10% (not 5%): LibriSpeech is in the leaderboard average and we
+# don't score it, so a read-speech regression would go unnoticed.
+clean_probability = 0.10
+clean_anchor_probability = 0.15
+snr_bands = [
+    [-5.0, 6.0, 0.53],
+    [6.0, 14.0, 0.29],
+    [14.0, 24.0, 0.18],
+]
+full_noise_offset = true
+moving_probability = 0.20
+clamp_intermittent_noise = true
+
+[validation]
+num_examples = 768
+seed = 43
+clean_probability = 0.0
+wer_examples = 768
+wer_batch_size = 16
+wer_max_new_tokens = 256
+# = total rows of conv_dev.parquet (256 per source), so every clip is scored.
+conversational_wer_examples = 768
+
+[objective]
+distill = true
+teacher_mode = "dry"
+temperature = 1.0
+ce_weight = 0.0
+mask_punctuation = false
+
+[training]
+per_device_train_batch_size = 16
+per_device_eval_batch_size = 16
+gradient_accumulation_steps = 2
+dataloader_num_workers = 24
+
+learning_rate = 2e-6
+lr_scheduler_type = "cosine"
+warmup_steps = 0.03
+weight_decay = 0.01
+max_grad_norm = 1.0
+num_train_epochs = 2.0
+bf16 = true
+fp16 = false
+gradient_checkpointing = true
+
+eval_strategy = "steps"
+eval_steps = 300
+save_strategy = "steps"
+save_steps = 300
+save_total_limit = 5
+load_best_model_at_end = false
+logging_steps = 10
+remove_unused_columns = false
+report_to = "none"
