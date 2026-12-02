@@ -37,6 +37,9 @@ DATASETS = [
     ("urgent2024", DEFAULT_DATASET, "urgent2024", "test"),
 ]
 
+# 256 suits greedy on an H200; beam search multiplies the batch by num_beams, so 3-beam needs ~64.
+BATCH_SIZE = int(os.environ.get("OPENASR_BATCH_SIZE", "256"))
+
 _only = os.environ.get("OPENASR_ONLY")
 if _only:
     _keep = {name.strip() for name in _only.split(",")}
@@ -110,7 +113,7 @@ def main() -> int:
         "image": "hf.co/spaces/hf-audio/open-asr-leaderboard-transformers",
         "versions": versions,
         "gpu": torch.cuda.get_device_name(0),
-        "batch_size": 256,
+        "batch_size": BATCH_SIZE,
         "warmup_steps": 1,
         "max_new_tokens": 512,
         "dtype": "bfloat16",
@@ -142,7 +145,7 @@ def main() -> int:
             sys.executable, "-u", str(runner),
             "--model_id", MODEL_ID, "--revision", MODEL_REVISION,
             "--dataset_path", dataset_path, "--dataset", dataset_config,
-            "--split", split, "--device", "0", "--batch_size", "256",
+            "--split", split, "--device", "0", "--batch_size", str(BATCH_SIZE),
             "--max_eval_samples", "-1", "--max_new_tokens", "512",
             "--warmup_steps", "1",
         ]

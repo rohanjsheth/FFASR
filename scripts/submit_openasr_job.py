@@ -21,6 +21,8 @@ def main() -> None:
     parser.add_argument("--timeout-minutes", type=int, default=75)
     parser.add_argument("--max-usd", type=float, default=7.0,
                         help="Refuse to launch if timeout x H200 price exceeds this.")
+    parser.add_argument("--batch-size", type=int, default=256,
+                        help="Eval batch size; use ~64 when the revision decodes with num_beams=3.")
     parser.add_argument("--only", default="",
                         help="Comma-separated subset of run_openasr_job.DATASETS labels, for smoke tests.")
     args = parser.parse_args()
@@ -60,6 +62,7 @@ def main() -> None:
         "max_compute_usd": round(max_compute_usd, 4),
         "model_id": args.model_id,
         "model_revision": revision,
+        "batch_size": args.batch_size,
         "only": args.only or "all 7 public",
         "upstream_revision": "b8062fcb25390105385e1b29c84415b9c80e8986",
         "official_image_space_revision_at_submission": api.space_info(
@@ -79,6 +82,7 @@ def main() -> None:
             "OPENASR_RUN_ID": run_id,
             "OPENASR_MODEL_ID": args.model_id,
             "OPENASR_MODEL_REVISION": revision,
+            "OPENASR_BATCH_SIZE": str(args.batch_size),
             **({"OPENASR_ONLY": args.only} if args.only else {}),
             "OPENASR_SOFT_TIMEOUT": str(plan["timeout_seconds"] - 200),
             "OPENASR_HARD_TIMEOUT": str(plan["timeout_seconds"]),
