@@ -775,3 +775,73 @@ def test_anchor_builder_refuses_zero_row_source(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="zero rows"):
         list(rows)
     assert "peoples_speech" not in build_clean_anchors.TRAIN_SOURCES
+
+
+def test_clip_and_band_limit_primitives() -> None:
+    from scipy.signal import welch
+
+    from audio_utils.audio_mixing import band_limit, clip
+
+    rng = np.random.default_rng(0)
+    x = 0.3 * rng.standard_normal(16000 * 2)
+    for fraction in (0.01, 0.14):
+        y = clip(x, fraction)
+        peak = np.abs(y).max()
+        assert peak == pytest.approx(np.abs(x).max())
+        assert np.mean(np.abs(y) >= peak * (1 - 1e-9)) == pytest.approx(fraction, abs=2e-3)
+
+    y = band_limit(x, 16000, 8000)
+    assert len(y) == len(x)
+    f, p_in = welch(x, 16000, nperseg=1024)
+    _, p_out = welch(y, 16000, nperseg=1024)
+    passband = (f > 500) & (f < 3000)
+    stopband = f > 5000
+    assert np.allclose(p_out[passband].mean() / p_in[passband].mean(), 1.0, atol=0.1)
+    assert 10 * np.log10(p_out[stopband].mean() / p_in[stopband].mean()) < -50
+
+
+def test_scene_distortions_are_student_only_and_off_by_default() -> None:
+    import dataclasses
+
+    speech, noises, rirs = _make_datasets(n_speech=6, n_noise=3, n_rirs=5, noise_seconds=10)
+    groups = get_groups(rirs, min_rirs=3)
+
+    # Disabled (the default) draws nothing extra, so existing configs render the same scenes.
+    base = sample_scene_recipe(0, noises, groups, np.random.default_rng(7), 2)
+    assert base.distortion is None
+    rng_a, rng_b = np.random.default_rng(7), np.random.default_rng(7)
+    sample_scene_recipe(0, noises, groups, rng_a, 2)
+    sample_scene_recipe(0, noises, groups, rng_b, 2, clip_probability=0.0)
+    assert rng_a.random() == rng_b.random()
+
+    # Mutually exclusive, roughly at the requested rates.
+    rng = np.random.default_rng(0)
+    kinds = [
+        sample_scene_recipe(
+            0, noises, groups, rng, 2, clip_probability=0.35, band_limit_probability=0.15
+        ).distortion
+        for _ in range(400)
+    ]
+    assert 0.28 < kinds.count("clip") / 400 < 0.42
+    assert 0.09 < kinds.count("band_limit") / 400 < 0.21
+
+    clean = render_scene_from_recipe(base, speech, noises, rirs, SR, teacher=True, teacher_mode="dry")
+    assert clean["metadata"]["distortion"] is None
+    for recipe in (
+        dataclasses.replace(base, distortion="clip", clipped_fraction=0.1),
+        # Fixture audio is 8 kHz, so cut at 1 kHz to make the band limit visible.
+        dataclasses.replace(base, distortion="band_limit", band_limit_sr=2000),
+    ):
+        for mode in ("dry", "reverb"):
+            plain = render_scene_from_recipe(base, speech, noises, rirs, SR, teacher=True, teacher_mode=mode)
+            out = render_scene_from_recipe(recipe, speech, noises, rirs, SR, teacher=True, teacher_mode=mode)
+            assert out["metadata"]["distortion"] == recipe.distortion
+            assert len(out["audio"]) == len(plain["audio"])
+            assert not np.allclose(out["audio"], plain["audio"])
+            np.testing.assert_array_equal(out["teacher_audio"], plain["teacher_audio"])
+
+    with pytest.raises(ValueError, match="clip_probability"):
+        SceneDataset(
+            speech_ds=speech, noise_ds=noises, rir_ds=rirs, base_seed=0, sample_rate=SR,
+            clip_probability=0.7, band_limit_probability=0.4,
+        )

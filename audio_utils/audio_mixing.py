@@ -178,3 +178,26 @@ def prevent_clipping(
         noise *= scale
 
     return mixture, speech, noise, scale, over
+
+def clip(audio: FloatArray, clipped_fraction: float) -> FloatArray:
+    peak = float(np.max(np.abs(audio)))
+    threshold = float(np.quantile(np.abs(audio), 1.0 - clipped_fraction))
+    if threshold <= 0.0:
+        return audio
+    return np.clip(audio, -threshold, threshold) * (peak / threshold)
+
+
+def band_limit(audio: FloatArray, sr: int, target_sr: int = 8000) -> FloatArray:
+    """Remove everything above target_sr / 2 by resampling down and back up.
+
+    Gives the brick-wall cutoff URGENT2024 shows (50-75 dB down above ~4 kHz); target_sr
+    7000 gives the ~3.5 kHz variant. Output length matches the input.
+    """
+    from math import gcd
+
+    from scipy.signal import resample_poly
+
+    g = gcd(sr, target_sr)
+    up, down = target_sr // g, sr // g
+    restored = resample_poly(resample_poly(audio, up, down), down, up)
+    return restored[: len(audio)].astype(audio.dtype, copy=False)

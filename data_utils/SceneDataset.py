@@ -32,6 +32,8 @@ class SceneDataset(Dataset):
         clamp_intermittent_noise: bool = False,
         clean_anchor_ds: HFDataset | None = None,
         clean_anchor_probability: float = 0.0,
+        clip_probability: float = 0.0,
+        band_limit_probability: float = 0.0,
     ) -> None:
         if teacher_mode not in ("dry", "reverb"):
             raise ValueError(f"Unknown teacher_mode {teacher_mode!r}; expected 'dry' or 'reverb'")
@@ -45,6 +47,13 @@ class SceneDataset(Dataset):
             raise ValueError(
                 f"clean_probability ({clean_probability}) + clean_anchor_probability "
                 f"({clean_anchor_probability}) must be <= 1.0"
+            )
+        if min(clip_probability, band_limit_probability) < 0.0 or (
+            clip_probability + band_limit_probability > 1.0
+        ):
+            raise ValueError(
+                f"clip_probability ({clip_probability}) and band_limit_probability "
+                f"({band_limit_probability}) must be >= 0 and sum to <= 1.0"
             )
         if clean_anchor_probability > 0.0 and (clean_anchor_ds is None or len(clean_anchor_ds) == 0):
             raise ValueError(
@@ -72,6 +81,9 @@ class SceneDataset(Dataset):
         self._clamp_intermittent_noise = clamp_intermittent_noise
         self._clean_anchor_ds = clean_anchor_ds
         self._clean_anchor_probability = clean_anchor_probability
+        # Fractions of the noisy scenes, not of all samples; clean and anchor rows stay clean.
+        self._clip_probability = clip_probability
+        self._band_limit_probability = band_limit_probability
 
     def __len__(self) -> int:
         return len(self._speech_ds)
@@ -106,6 +118,8 @@ class SceneDataset(Dataset):
             snr_bands=self._snr_bands,
             full_noise_offset=self._full_noise_offset,
             moving_probability=self._moving_probability,
+            clip_probability=self._clip_probability,
+            band_limit_probability=self._band_limit_probability,
         )
         return render_scene_from_recipe(
             recipe,

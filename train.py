@@ -370,6 +370,8 @@ def train(config: dict[str, Any], fold: int) -> None:
         clamp_intermittent_noise=scene_config.get("clamp_intermittent_noise", False),
         clean_anchor_ds=clean_anchor_ds,
         clean_anchor_probability=scene_config.get("clean_anchor_probability", 0.0),
+        clip_probability=scene_config.get("clip_probability", 0.0),
+        band_limit_probability=scene_config.get("band_limit_probability", 0.0),
     )
     validation_dataset = SceneDataset(
         speech_ds=validation_speech_ds,

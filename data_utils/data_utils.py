@@ -8,12 +8,21 @@ from scipy.signal import resample_poly
 import numpy as np
 import numpy.typing as npt
 import io, soundfile as sf
+from audio_utils.audio_mixing import band_limit, clip
 from audio_utils.audio_types import FloatArray, Speech, Noise, SceneConfig
 from audio_utils.make_scene import make_scene_components
 
 
 RIRIndex = dict[str, dict[str, npt.NDArray[np.intp]]]
 TeacherMode = Literal["dry", "reverb"]
+Distortion = Literal["clip", "band_limit"]
+
+# Severity ranges for the student-only distortions, sized from the URGENT2024 test split:
+# clipped clips have up to ~14% of samples at the peak, and band-limited clips are mostly
+# cut at ~4 kHz (8 kHz rate) with a minority at ~3.5 kHz (7 kHz rate).
+CLIPPED_FRACTION_RANGE = (0.005, 0.15)
+BAND_LIMIT_RATES = (8000, 7000)
+BAND_LIMIT_RATE_WEIGHTS = (0.8, 0.2)
 
 
 class RenderedScene(TypedDict, total=False):
@@ -38,6 +47,9 @@ class SceneRecipe:
     rng_seed: int
     offset_fractions: tuple[float, ...] | None = None
     speech_end_rir_index: int | None = None
+    distortion: Distortion | None = None
+    clipped_fraction: float = 0.0
+    band_limit_sr: int = 0
 
 
 def _to_mono(audio: FloatArray) -> FloatArray:
@@ -149,6 +161,8 @@ def sample_scene_recipe(
     snr_bands: Sequence[Sequence[float]] | None = None,
     full_noise_offset: bool = False,
     moving_probability: float = 0.0,
+    clip_probability: float = 0.0,
+    band_limit_probability: float = 0.0,
 ) -> SceneRecipe:
     if not groups:
         raise ValueError("No (Room, Receiver Label) RIR groups available")
@@ -207,6 +221,21 @@ def sample_scene_recipe(
     pink_db = float(rng.uniform(35, 55))
     rng_seed = int(rng.integers(0, np.iinfo(np.int64).max))
 
+    # Drawn after everything else, and only when enabled, so configs without distortions
+    # consume the RNG exactly as before and render identical scenes.
+    distortion: Distortion | None = None
+    clipped_fraction = 0.0
+    band_limit_sr = 0
+    if clip_probability > 0.0 or band_limit_probability > 0.0:
+        # At most one per scene: URGENT2024 never both clips and band-limits a clip.
+        draw = float(rng.random())
+        if draw < clip_probability:
+            distortion = "clip"
+            clipped_fraction = float(rng.uniform(*CLIPPED_FRACTION_RANGE))
+        elif draw < clip_probability + band_limit_probability:
+            distortion = "band_limit"
+            band_limit_sr = int(rng.choice(BAND_LIMIT_RATES, p=BAND_LIMIT_RATE_WEIGHTS))
+
     return SceneRecipe(
         speech_index=speech_index,
         room=room,
@@ -221,6 +250,9 @@ def sample_scene_recipe(
         rng_seed=rng_seed,
         offset_fractions=offset_fractions,
         speech_end_rir_index=speech_end_rir_index,
+        distortion=distortion,
+        clipped_fraction=clipped_fraction,
+        band_limit_sr=band_limit_sr,
     )
 
 
@@ -302,6 +334,16 @@ def render_scene_from_recipe(
         speech_end_distance=speech_end_distance,
         clamp_intermittent_noise=clamp_intermittent_noise,
     )
+
+    # Student-only channel distortion, applied to the finished mix (URGENT2024 clips after
+    # noise is added). Teacher audio below is never distorted.
+    if recipe.distortion == "clip":
+        scene = clip(scene, recipe.clipped_fraction)
+        metadata["clipped_fraction"] = recipe.clipped_fraction
+    elif recipe.distortion == "band_limit":
+        scene = band_limit(scene, sr, recipe.band_limit_sr)
+        metadata["band_limit_sr"] = recipe.band_limit_sr
+    metadata["distortion"] = recipe.distortion
 
     rendered: RenderedScene = {"audio": scene, "text": text, "metadata": metadata}
 
