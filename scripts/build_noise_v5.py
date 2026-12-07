@@ -343,7 +343,7 @@ def build_finalize(args: argparse.Namespace) -> None:
                                      pa.array(categories, pa.string()))
             table = table.filter(pa.array(keep))
         out = args.output_dir / shard.name
-        pq.write_table(table, out, row_group_size=64)
+        pq.write_table(table, out, row_group_size=8)
         report["rows"][shard.name] = table.num_rows
     (args.output_dir / "finalize_report.json").write_text(json.dumps(report, indent=2))
     print("FINALIZE_OK", json.dumps(report), flush=True)

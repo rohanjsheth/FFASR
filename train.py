@@ -18,6 +18,7 @@ from transformers.trainer_utils import get_last_checkpoint
 from data_utils.SceneDataset import SceneDataset
 from data_utils.data_utils import audio_duration_seconds, render_clean_scene
 from data_utils.data_collator import Qwen3ASRDataCollator
+from data_utils.parquet_pool import ConcatPool, ParquetAudioPool
 from data_utils.room_folds import FOLDS
 from training_utils.distill_trainer import DistillTrainer
 from training_utils.epoch_callback import SceneEpochCallback
@@ -166,9 +167,13 @@ def load_training_noise(
         return musan_noise
     base = musan_noise.select_columns(["audio"])
     base = base.add_column("source", ["musan_noise"] * len(base))
-    extra_ds = load_dataset("parquet", data_files=extra, split="train", cache_dir=cache_dir)
-    extra_ds = extra_ds.select_columns(["audio", "source"]).cast_column("audio", Audio(decode=False))
-    return concatenate_datasets([base, extra_ds])
+    if extra.startswith("hf://"):
+        extra_ds = load_dataset("parquet", data_files=extra, split="train", cache_dir=cache_dir)
+        extra_ds = extra_ds.select_columns(["audio", "source"]).cast_column("audio", Audio(decode=False))
+        return concatenate_datasets([base, extra_ds])
+    # Local files are read a row group at a time: load_dataset would copy the whole
+    # pool into an arrow cache first, with memory and disk growing with its size.
+    return ConcatPool([base, ParquetAudioPool(extra)])
 
 
 def load_rir_folds(
