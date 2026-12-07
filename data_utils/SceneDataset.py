@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from datasets import Dataset as HFDataset
 from data_utils.data_utils import (
@@ -34,6 +34,7 @@ class SceneDataset(Dataset):
         clean_anchor_probability: float = 0.0,
         clip_probability: float = 0.0,
         band_limit_probability: float = 0.0,
+        noise_source_weights: Mapping[str, float] | None = None,
     ) -> None:
         if teacher_mode not in ("dry", "reverb"):
             raise ValueError(f"Unknown teacher_mode {teacher_mode!r}; expected 'dry' or 'reverb'")
@@ -84,6 +85,23 @@ class SceneDataset(Dataset):
         # Fractions of the noisy scenes, not of all samples; clean and anchor rows stay clean.
         self._clip_probability = clip_probability
         self._band_limit_probability = band_limit_probability
+        # Without weights every noise row is equally likely (v4 behaviour). With them, a
+        # source is drawn by weight first, so a small pool (babble) can be rare or common
+        # regardless of how many rows it has.
+        self._noise_pools = None
+        self._noise_pool_probabilities = None
+        if noise_source_weights:
+            sources = np.asarray(noise_ds["source"])
+            names = sorted(noise_source_weights)
+            weights = np.asarray([float(noise_source_weights[n]) for n in names])
+            if (weights <= 0).any():
+                raise ValueError(f"noise_source_weights must be positive: {noise_source_weights}")
+            pools = [np.flatnonzero(sources == name) for name in names]
+            missing = [name for name, pool in zip(names, pools) if pool.size == 0]
+            if missing:
+                raise ValueError(f"noise_source_weights name sources with no rows: {missing}")
+            self._noise_pools = tuple(pools)
+            self._noise_pool_probabilities = weights / weights.sum()
 
     def __len__(self) -> int:
         return len(self._speech_ds)
@@ -120,6 +138,8 @@ class SceneDataset(Dataset):
             moving_probability=self._moving_probability,
             clip_probability=self._clip_probability,
             band_limit_probability=self._band_limit_probability,
+            noise_pools=self._noise_pools,
+            noise_pool_probabilities=self._noise_pool_probabilities,
         )
         return render_scene_from_recipe(
             recipe,

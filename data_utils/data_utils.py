@@ -151,6 +151,24 @@ def _sample_target_snr(
     return float(rng.uniform(lows[chosen], highs[chosen]))
 
 
+def _sample_pooled_noises(
+    rng: np.random.Generator,
+    pools: Sequence[npt.NDArray[np.intp]],
+    probabilities: npt.NDArray[np.float64],
+    count: int,
+) -> tuple[int, ...]:
+    """Pick `count` distinct noise rows: a source by weight, then a row uniformly within it."""
+    if sum(len(pool) for pool in pools) < count:
+        raise ValueError(f"Noise pools hold fewer than {count} rows")
+    chosen: list[int] = []
+    while len(chosen) < count:
+        pool = pools[int(rng.choice(len(pools), p=probabilities))]
+        index = int(pool[rng.integers(len(pool))])
+        if index not in chosen:
+            chosen.append(index)
+    return tuple(chosen)
+
+
 def sample_scene_recipe(
     speech_index: int,
     noise_ds: Dataset,
@@ -163,6 +181,8 @@ def sample_scene_recipe(
     moving_probability: float = 0.0,
     clip_probability: float = 0.0,
     band_limit_probability: float = 0.0,
+    noise_pools: Sequence[npt.NDArray[np.intp]] | None = None,
+    noise_pool_probabilities: npt.NDArray[np.float64] | None = None,
 ) -> SceneRecipe:
     if not groups:
         raise ValueError("No (Room, Receiver Label) RIR groups available")
@@ -198,13 +218,15 @@ def sample_scene_recipe(
         speech_end_rir_index = None
         noise_rir_indices = tuple(int(index) for index in rir_indices[1:])
 
-    noise_indices = rng.choice(
-        len(noise_ds),
-        size=number_of_noises,
-        replace=False,
-    )
-
-    noise_indices = tuple(int(index) for index in noise_indices)
+    if noise_pools is None:
+        noise_indices = tuple(
+            int(index) for index in rng.choice(len(noise_ds), size=number_of_noises, replace=False)
+        )
+    else:
+        assert noise_pool_probabilities is not None
+        noise_indices = _sample_pooled_noises(
+            rng, noise_pools, noise_pool_probabilities, number_of_noises
+        )
 
     target_snr_db = _sample_target_snr(rng, snr_bands)
     if full_noise_offset:
@@ -344,6 +366,9 @@ def render_scene_from_recipe(
         scene = band_limit(scene, sr, recipe.band_limit_sr)
         metadata["band_limit_sr"] = recipe.band_limit_sr
     metadata["distortion"] = recipe.distortion
+
+    if all("source" in rec for rec in noise_recs):
+        metadata["noise_sources"] = [rec["source"] for rec in noise_recs]
 
     rendered: RenderedScene = {"audio": scene, "text": text, "metadata": metadata}
 

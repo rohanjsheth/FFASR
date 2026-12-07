@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import torch
-from datasets import Audio, Dataset, load_dataset
+from datasets import Audio, Dataset, concatenate_datasets, load_dataset
 from transformers import (
     AutoProcessor,
     Qwen3ASRForConditionalGeneration,
@@ -154,6 +154,23 @@ def load_noise(dataset_config: dict[str, Any], cache_dir: str) -> Dataset:
     ).cast_column("audio", Audio(decode=False))
 
 
+def load_training_noise(
+    dataset_config: dict[str, Any], cache_dir: str, musan_noise: Dataset
+) -> Dataset:
+    """MUSAN noise plus the extra v5 pools (DNS5, music, babble), each row tagged by `source`.
+
+    Validation keeps plain `noise_id`, so dev scenes stay identical to earlier runs.
+    """
+    extra = dataset_config.get("extra_noise_parquet")
+    if not extra:
+        return musan_noise
+    base = musan_noise.select_columns(["audio"])
+    base = base.add_column("source", ["musan_noise"] * len(base))
+    extra_ds = load_dataset("parquet", data_files=extra, split="train", cache_dir=cache_dir)
+    extra_ds = extra_ds.select_columns(["audio", "source"]).cast_column("audio", Audio(decode=False))
+    return concatenate_datasets([base, extra_ds])
+
+
 def load_rir_folds(
     dataset_config: dict[str, Any],
     fold: int,
@@ -296,6 +313,7 @@ def train(config: dict[str, Any], fold: int) -> None:
         dataset_config, validation_config, cache_dir
     )
     noise_ds = load_noise(dataset_config, cache_dir)
+    train_noise_ds = load_training_noise(dataset_config, cache_dir, noise_ds)
     train_rir_ds, validation_rir_ds = load_rir_folds(dataset_config, fold, cache_dir)
 
     clean_anchor_ds = None
@@ -338,7 +356,7 @@ def train(config: dict[str, Any], fold: int) -> None:
 
     print(
         f"Dataset rows: training speech={len(train_speech_ds)}, "
-        f"validation speech={len(validation_speech_ds)}, noise={len(noise_ds)}, "
+        f"validation speech={len(validation_speech_ds)}, noise={len(noise_ds)} (training {len(train_noise_ds)}), "
         f"training RIRs={len(train_rir_ds)}, validation RIRs={len(validation_rir_ds)}"
         + (f", clean anchors={len(clean_anchor_ds)}" if clean_anchor_ds is not None else "")
         + (f", conv val={len(conv_val_dataset)}" if conv_val_dataset is not None else "")
@@ -356,7 +374,7 @@ def train(config: dict[str, Any], fold: int) -> None:
 
     train_dataset = SceneDataset(
         speech_ds=train_speech_ds,
-        noise_ds=noise_ds,
+        noise_ds=train_noise_ds,
         rir_ds=train_rir_ds,
         base_seed=scene_config["base_seed"],
         sample_rate=sample_rate,
@@ -372,6 +390,7 @@ def train(config: dict[str, Any], fold: int) -> None:
         clean_anchor_probability=scene_config.get("clean_anchor_probability", 0.0),
         clip_probability=scene_config.get("clip_probability", 0.0),
         band_limit_probability=scene_config.get("band_limit_probability", 0.0),
+        noise_source_weights=scene_config.get("noise_source_weights"),
     )
     validation_dataset = SceneDataset(
         speech_ds=validation_speech_ds,

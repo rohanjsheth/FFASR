@@ -845,3 +845,36 @@ def test_scene_distortions_are_student_only_and_off_by_default() -> None:
             speech_ds=speech, noise_ds=noises, rir_ds=rirs, base_seed=0, sample_rate=SR,
             clip_probability=0.7, band_limit_probability=0.4,
         )
+
+
+def test_noise_source_weights_pick_sources_by_weight_not_row_count() -> None:
+    speech, noises, rirs = _make_datasets(n_speech=6, n_noise=3, n_rirs=5, noise_seconds=10)
+    # 40 "big" rows vs 3 "small" rows: by row count small would be ~7%; weights make it 50%.
+    big = Dataset.from_list([dict(noises[i % 3]) for i in range(40)]).add_column("source", ["big"] * 40)
+    small = noises.add_column("source", ["small"] * 3)
+    from datasets import concatenate_datasets
+
+    pooled = concatenate_datasets([big, small])
+    ds = SceneDataset(
+        speech_ds=speech, noise_ds=pooled, rir_ds=rirs, base_seed=0, sample_rate=SR,
+        number_of_noises=2, clean_probability=0.0,
+        noise_source_weights={"big": 0.5, "small": 0.5},
+    )
+    picks = []
+    for i in range(300):
+        ds.set_epoch(i)
+        picks.extend(ds[i % len(speech)]["metadata"]["noise_sources"])
+    share = picks.count("small") / len(picks)
+    assert 0.4 < share < 0.6, share
+
+    with pytest.raises(ValueError, match="no rows"):
+        SceneDataset(
+            speech_ds=speech, noise_ds=pooled, rir_ds=rirs, base_seed=0, sample_rate=SR,
+            noise_source_weights={"big": 1.0, "babble": 0.1},
+        )
+
+    # Without weights the recipe draws exactly as before.
+    groups = get_groups(rirs, min_rirs=3)
+    a = sample_scene_recipe(0, noises, groups, np.random.default_rng(3), 2)
+    b = sample_scene_recipe(0, noises, groups, np.random.default_rng(3), 2, noise_pools=None)
+    assert a == b
