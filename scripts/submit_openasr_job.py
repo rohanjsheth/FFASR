@@ -25,6 +25,8 @@ def main() -> None:
                         help="Eval batch size; use ~64 when the revision decodes with num_beams=3.")
     parser.add_argument("--only", default="",
                         help="Comma-separated subset of run_openasr_job.DATASETS labels, for smoke tests.")
+    parser.add_argument("--allow-concurrent", action="store_true",
+                        help="Launch even if another tiro-openasr job is running (each still capped by --max-usd).")
     args = parser.parse_args()
     api = HfApi()
     identity = api.whoami()
@@ -48,7 +50,7 @@ def main() -> None:
         j for j in api.list_jobs(labels={"task": "tiro-openasr"})
         if j.status.stage not in {"COMPLETED", "ERROR", "CANCELED", "DELETED"}
     ]
-    if active:
+    if active and not args.allow_concurrent:
         raise RuntimeError(f"An evaluation already exists: {[j.id for j in active]}")
     script = Path(__file__).with_name("run_openasr_job.py")
     payload = base64.b64encode(script.read_bytes()).decode("ascii")

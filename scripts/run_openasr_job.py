@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import importlib.metadata
 import json
 import os
@@ -20,6 +21,12 @@ import urllib.request
 # The old 48219c6 pin scored the legacy 8-split table, which is not what the board
 # ranks today, so v1/v2 numbers from it are not comparable to Musci's 5.15.
 UPSTREAM_REVISION = "b8062fcb25390105385e1b29c84415b9c80e8986"
+# Cohere Transcribe 2 (cohere_asr_v2) landed in transformers on 2026-12-07, after the official
+# image was last built, so runs of it install the commit c1 was trained with inside the job.
+COHERE_V2_TRANSFORMERS = (
+    "transformers @ https://github.com/huggingface/transformers/archive/"
+    "4d3c8dcf9064055d92f5ff36b6b5e25706cb79c0.tar.gz"
+)
 # Both required, so a run can never silently score a default checkpoint.
 MODEL_ID = os.environ["OPENASR_MODEL_ID"]
 MODEL_REVISION = os.environ["OPENASR_MODEL_REVISION"]
@@ -70,6 +77,62 @@ def run_logged(command: list[str], cwd: Path, log_path: Path, seconds: float) ->
         return proc.wait()
 
 
+# The pinned run_eval.py has no Cohere Transcribe 2 path: its Cohere branch is picked by model
+# name and calls the v1 processor, and its generic transcription path reads the prompt length from
+# input_ids (v2 returns decoder_input_ids). This adds one branch, keyed on model_type so the base
+# and fine-tunes take the same path; loading, normalisation and scoring stay upstream's.
+COHERE_V2_PATCH = [
+    (
+        '    is_gemma4 = "gemma-4" in args.model_id.lower()\n',
+        '    is_gemma4 = "gemma-4" in args.model_id.lower()\n'
+        '    is_cohere_v2 = config.model_type == "cohere_asr_v2"\n'
+        "    if is_cohere_v2:\n"
+        "        is_cohere = False\n",
+    ),
+    (
+        "        elif has_transcription_processor:\n"
+        '            if "voxtral" in args.model_id.lower():\n',
+        "        elif is_cohere_v2:\n"
+        "            inputs = processor.apply_transcription_request(\n"
+        '                audio=audios, language="en", processor_kwargs={"sampling_rate": sampling_rate}\n'
+        "            )\n"
+        "            # Audio past Cohere's clip limit is split into chunks, one generated row each.\n"
+        '            cohere_v2_rows = [int(sample) for sample, _ in inputs.pop("audio_chunk_index")]\n'
+        '            prompt_len = inputs["decoder_input_ids"].shape[1]\n'
+        "        elif has_transcription_processor:\n"
+        '            if "voxtral" in args.model_id.lower():\n',
+    ),
+    (
+        "        elif has_transcription_processor or texts is not None:\n",
+        "        elif is_cohere_v2:\n"
+        "            rows = processor.batch_decode(pred_ids[:, prompt_len:], skip_special_tokens=True)\n"
+        "            merged = {}\n"
+        "            for sample, row in zip(cohere_v2_rows, rows, strict=True):\n"
+        "                merged.setdefault(sample, []).append(row.strip())\n"
+        "            # Same parenthesis handling upstream applies to Cohere v1 output.\n"
+        '            pred_text = [remove_brackets(" ".join(merged[s])) for s in sorted(merged)]\n'
+        "        elif has_transcription_processor or texts is not None:\n",
+    ),
+]
+
+
+def patch_cohere_v2(runner: Path, output: Path) -> Path:
+    source = runner.read_text()
+    patched = source
+    for old, new in COHERE_V2_PATCH:
+        if patched.count(old) != 1:
+            raise RuntimeError(f"Cohere v2 patch anchor not found exactly once: {old!r}")
+        patched = patched.replace(old, new)
+    target = runner.with_name("run_eval_cohere_v2.py")
+    target.write_text(patched)
+    diff = difflib.unified_diff(
+        source.splitlines(keepends=True), patched.splitlines(keepends=True),
+        "transformers/run_eval.py", "transformers/run_eval_cohere_v2.py",
+    )
+    (output / "run_eval_cohere_v2.diff").write_text("".join(diff))
+    return target
+
+
 def main() -> int:
     started = time.monotonic()
     deadline = started + int(os.environ.get("OPENASR_SOFT_TIMEOUT", "6100"))
@@ -92,24 +155,47 @@ def main() -> int:
     for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[var] = "1"
 
+    from huggingface_hub import hf_hub_download
+
+    model_type = json.loads(
+        Path(hf_hub_download(MODEL_ID, "config.json", revision=MODEL_REVISION)).read_text()
+    )["model_type"]
+    upstream_runner = "transformers/run_eval.py (unmodified)"
+    transformers_install = "image default"
+    if model_type == "cohere_asr_v2":
+        rc = run_logged(
+            [sys.executable, "-m", "pip", "install", "--no-cache-dir", COHERE_V2_TRANSFORMERS],
+            work, output / "pip_install.log", 900,
+        )
+        if rc:
+            raise RuntimeError(f"Installing {COHERE_V2_TRANSFORMERS} failed ({rc})")
+        transformers_install = COHERE_V2_TRANSFORMERS
+        runner = patch_cohere_v2(runner, output)
+        upstream_runner = "transformers/run_eval.py + cohere_asr_v2 branch (run_eval_cohere_v2.diff)"
+
     versions = {}
-    for package in ("torch", "transformers", "datasets", "huggingface_hub", "kaldialign"):
+    for package in ("torch", "transformers", "datasets", "huggingface_hub", "tokenizers", "kaldialign"):
         versions[package] = importlib.metadata.version(package)
     import torch
-    from transformers import AutoConfig, AutoProcessor, MODEL_FOR_MULTIMODAL_LM_MAPPING
+    from transformers import (
+        AutoConfig, AutoProcessor, MODEL_FOR_MULTIMODAL_LM_MAPPING, MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING,
+    )
 
     config = AutoConfig.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
     processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
-    if type(config) not in MODEL_FOR_MULTIMODAL_LM_MAPPING:
-        raise RuntimeError("Official image cannot load Tiro through native Transformers")
+    mapping = MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING if model_type == "cohere_asr_v2" else MODEL_FOR_MULTIMODAL_LM_MAPPING
+    if type(config) not in mapping:
+        raise RuntimeError(f"Transformers {versions['transformers']} cannot load {model_type} natively")
     if not hasattr(processor, "apply_transcription_request"):
-        raise RuntimeError("Official image lacks the native Qwen transcription processor")
+        raise RuntimeError(f"Processor for {model_type} lacks apply_transcription_request")
 
     provenance = {
         "model_id": MODEL_ID,
         "model_revision": MODEL_REVISION,
         "upstream_revision": UPSTREAM_REVISION,
-        "upstream_runner": "transformers/run_eval.py (unmodified)",
+        "model_type": model_type,
+        "upstream_runner": upstream_runner,
+        "transformers_install": transformers_install,
         "image": "hf.co/spaces/hf-audio/open-asr-leaderboard-transformers",
         "versions": versions,
         "gpu": torch.cuda.get_device_name(0),
