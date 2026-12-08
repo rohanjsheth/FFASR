@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unicodedata
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -114,4 +114,81 @@ class Qwen3ASRDataCollator:
             labels = batch["labels"]
             labels[torch.isin(labels, self._punctuation_ids)] = -100
 
+        return batch
+
+
+# Cohere's processor splits audio over 30 s into chunks, and chunked audio can't carry labels.
+# Scenes run past their source clip by the reverb tail, so a <=30 s clip can render longer;
+# the tail is cut (the speech itself is filtered to fit by max_duration_seconds).
+COHERE_MAX_TRAIN_SECONDS = 30.0
+
+
+class CohereASRDataCollator:
+    """Cohere Transcribe 2 batches: log-mel features + decoder prompt with the transcript.
+
+    Labels come from the processor already shifted against `decoder_input_ids`, so position i
+    of the logits scores labels[i]; only the transcript and its <|endoftext|> are supervised.
+    """
+
+    def __init__(
+        self,
+        processor: Any,
+        sample_rate: int,
+        language: str,
+        mask_punctuation: bool = False,
+        transcript_mode: str = "verbatim",
+    ) -> None:
+        from training_utils.model_family import cohere_language_code
+
+        self._processor = processor
+        self._sample_rate = sample_rate
+        self._language = cohere_language_code(language)
+        self._transcript_mode = transcript_mode
+        self._mask_punctuation = mask_punctuation
+        self._punctuation_ids = punctuation_token_ids(processor.tokenizer)
+        self._max_samples = int(COHERE_MAX_TRAIN_SECONDS * sample_rate)
+
+    def __call__(self, features: list[RenderedScene]) -> BatchFeature:
+        if not features:
+            raise ValueError("Cannot collate an empty batch")
+
+        texts = [render["text"] for render in features]
+        batch = self._encode([render["audio"] for render in features], texts)
+
+        if "teacher_audio" in features[0]:
+            teacher = self._encode([render["teacher_audio"] for render in features], texts)
+            for key, value in teacher.items():
+                batch[f"teacher_{key}"] = value
+
+        return batch
+
+    def _encode(self, audios: list[FloatArray], texts: list[str]) -> BatchFeature:
+        conversations = [
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "audio", "audio": audio[: self._max_samples]},
+                        {
+                            "type": "text",
+                            "language": self._language,
+                            "transcript_mode": self._transcript_mode,
+                        },
+                    ],
+                },
+                {"role": "assistant", "content": text},
+            ]
+            for audio, text in zip(audios, texts, strict=True)
+        ]
+        batch = self._processor.apply_chat_template(
+            conversations,
+            tokenize=True,
+            return_dict=True,
+            processor_kwargs={"output_labels": True, "sampling_rate": self._sample_rate},
+        )
+        # A list of (sample, chunk) pairs for long-audio decoding; the model takes tensors only.
+        batch.pop("audio_chunk_index", None)
+        if self._mask_punctuation:
+            labels = batch["labels"]
+            labels[torch.isin(labels, self._punctuation_ids)] = -100
         return batch

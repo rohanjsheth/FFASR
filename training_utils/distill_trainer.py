@@ -48,6 +48,27 @@ class DistillTrainer(Trainer):
         self._temperature = float(temperature)
         self._ce_weight = float(ce_weight)
 
+    def label_shift(self) -> int:
+        """Decoder-only (Qwen3-ASR): logits[t] predicts token t+1, so labels shift by one.
+        Encoder-decoder (Cohere): the processor already shifted decoder_input_ids against
+        labels, so logits[t] scores labels[t]."""
+        config = getattr(self.model, "config", None)
+        return 0 if getattr(config, "is_encoder_decoder", False) else 1
+
+    @staticmethod
+    def select_supervised(logits: Tensor, labels: Tensor, shift: int) -> tuple[Tensor, Tensor]:
+        """Logits at the supervised text positions and the tokens they should predict.
+
+        Each side is selected on its own labels, so dry teacher audio (fewer audio frames for
+        Qwen3-ASR) still lines up token for token with the student; scripts/verify_kl.py checks
+        this selection against the labels on real weights.
+        """
+        if shift:
+            logits = logits[:, :-shift]
+        targets = labels[:, shift:]
+        mask = targets != -100
+        return logits[mask], targets[mask]
+
     def compute_loss(
         self,
         model: Module,
@@ -71,8 +92,8 @@ class DistillTrainer(Trainer):
         student_labels = student_inputs.pop("labels")
         teacher_labels = teacher_inputs.pop("labels")
 
+        shift = self.label_shift()
         student_outputs = model(**student_inputs)
-        student_logits = student_outputs.logits[:, :-1]
 
         # accelerate autocasts only the model it prepared; mirror training precision
         # on the frozen teacher without hardcoding bfloat16.
@@ -83,16 +104,16 @@ class DistillTrainer(Trainer):
             else contextlib.nullcontext()
         )
         with torch.no_grad(), autocast_ctx:
-            teacher_logits = self._teacher_model(**teacher_inputs).logits[:, :-1]
+            teacher_logits = self._teacher_model(**teacher_inputs).logits
 
         # Select supervised text positions independently on each side so dry
         # teacher audio (fewer <|audio_pad|> frames) aligns 1-to-1 with student
         # text tokens without ever materializing full-sequence fp32 logits.
-        s_mask = student_labels[:, 1:] != -100
-        t_mask = teacher_labels[:, 1:] != -100
+        s_logits, student_targets = self.select_supervised(student_outputs.logits, student_labels, shift)
+        t_logits, _ = self.select_supervised(teacher_logits, teacher_labels, shift)
 
-        s_count = int(s_mask.sum().item())
-        t_count = int(t_mask.sum().item())
+        s_count = int(student_targets.numel())
+        t_count = int(t_logits.shape[0])
         if s_count != t_count:
             raise ValueError(
                 f"Student and teacher supervised token counts differ ({s_count} vs {t_count}); "
@@ -100,11 +121,11 @@ class DistillTrainer(Trainer):
             )
 
         if s_count == 0:
-            zero = student_logits.sum() * 0.0
+            zero = student_outputs.logits.sum() * 0.0
             return (zero, student_outputs) if return_outputs else zero
 
-        s_logits = student_logits[s_mask].float()
-        t_logits = teacher_logits[t_mask].float()
+        s_logits = s_logits.float()
+        t_logits = t_logits.float()
 
         teacher_probs = (t_logits / self._temperature).softmax(dim=-1)
         student_logp = (s_logits / self._temperature).log_softmax(dim=-1)
@@ -127,8 +148,7 @@ class DistillTrainer(Trainer):
         loss = kl_sum / denom
 
         if self._ce_weight > 0.0:
-            targets = student_labels[:, 1:][s_mask]
-            ce_loss = F.cross_entropy(s_logits, targets, reduction="sum") / denom
+            ce_loss = F.cross_entropy(s_logits, student_targets, reduction="sum") / denom
             loss = (1.0 - self._ce_weight) * loss + self._ce_weight * ce_loss
 
         # Mirror HF Trainer.compute_loss: when average_tokens_across_devices is

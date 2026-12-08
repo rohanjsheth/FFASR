@@ -9,7 +9,6 @@ import torch
 from datasets import Audio, Dataset, concatenate_datasets, load_dataset
 from transformers import (
     AutoProcessor,
-    Qwen3ASRForConditionalGeneration,
     Trainer,
     TrainingArguments,
 )
@@ -17,11 +16,12 @@ from transformers.trainer_utils import get_last_checkpoint
 
 from data_utils.SceneDataset import SceneDataset
 from data_utils.data_utils import audio_duration_seconds, render_clean_scene
-from data_utils.data_collator import Qwen3ASRDataCollator
 from data_utils.parquet_pool import ConcatPool, ParquetAudioPool
 from data_utils.room_folds import FOLDS
 from training_utils.distill_trainer import DistillTrainer
 from training_utils.epoch_callback import SceneEpochCallback
+from training_utils.eval_schedule import EvalScheduleCallback
+from training_utils.model_family import build_collator, build_student, build_teacher
 from training_utils.wer_callback import BandWERCallback
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "configs" / "train.toml"
@@ -117,6 +117,8 @@ def load_speech_splits(
 ) -> tuple[Dataset, Dataset]:
     text_column = dataset_config["text_column"]
     min_seconds = dataset_config["min_duration_seconds"]
+    # Optional: Cohere Transcribe 2 can't train on audio over 30 s, and scenes add a reverb tail.
+    max_seconds = dataset_config.get("max_duration_seconds")
     max_chars = dataset_config.get("max_transcript_chars", 1000)
 
     def prepare(parquet_pattern: str) -> Dataset:
@@ -132,7 +134,8 @@ def load_speech_splits(
         # A mangled transcript -- thousands of characters of raw TSV from a bad
         # manifest parse -- blows the fp32 logits cast. 20 such rows OOM'd a run.
         def keep(audio: dict[str, Any], text: str) -> bool:
-            if audio_duration_seconds(audio) < min_seconds:
+            duration = audio_duration_seconds(audio)
+            if duration < min_seconds or (max_seconds is not None and duration > max_seconds):
                 return False
             return len(text) <= max_chars and "\t" not in text and "\n" not in text
 
@@ -262,40 +265,61 @@ def validation_cache_path(
     )
 
 
-def build_model(
-    model_id: str,
-    cache_dir: str,
-    model_dtype: torch.dtype,
-) -> Qwen3ASRForConditionalGeneration:
-    model = Qwen3ASRForConditionalGeneration.from_pretrained(
-        model_id,
-        cache_dir=cache_dir,
-        dtype=model_dtype,
-        low_cpu_mem_usage=True,
+def build_train_scene_dataset(
+    config: dict[str, Any],
+    train_speech_ds: Dataset,
+    train_noise_ds: Any,
+    train_rir_ds: Dataset,
+    clean_anchor_ds: Dataset | None,
+) -> SceneDataset:
+    """The training scene stream; shared with scripts/sweep_batch_size.py."""
+    scene_config = config["scene"]
+    objective_config = config.get("objective", {})
+    return SceneDataset(
+        speech_ds=train_speech_ds,
+        noise_ds=train_noise_ds,
+        rir_ds=train_rir_ds,
+        base_seed=scene_config["base_seed"],
+        sample_rate=scene_config["sample_rate"],
+        number_of_noises=scene_config["number_of_noises"],
+        clean_probability=scene_config["clean_probability"],
+        teacher=objective_config.get("distill", False),
+        teacher_mode=objective_config.get("teacher_mode", "reverb"),
+        snr_bands=scene_config.get("snr_bands"),
+        full_noise_offset=scene_config.get("full_noise_offset", False),
+        moving_probability=scene_config.get("moving_probability", 0.0),
+        clamp_intermittent_noise=scene_config.get("clamp_intermittent_noise", False),
+        clean_anchor_ds=clean_anchor_ds,
+        clean_anchor_probability=scene_config.get("clean_anchor_probability", 0.0),
+        clip_probability=scene_config.get("clip_probability", 0.0),
+        band_limit_probability=scene_config.get("band_limit_probability", 0.0),
+        noise_source_weights=scene_config.get("noise_source_weights"),
     )
 
-    model.requires_grad_(False)
-    model.model.audio_tower.requires_grad_(True)
-    model.model.multi_modal_projector.requires_grad_(True)
-    model.config.use_cache = False
-    return model
 
-
-def build_teacher(
-    model_id: str,
-    cache_dir: str,
-    model_dtype: torch.dtype,
-) -> Qwen3ASRForConditionalGeneration:
-    teacher = Qwen3ASRForConditionalGeneration.from_pretrained(
-        model_id,
+def load_clean_anchors(dataset_config: dict[str, Any], cache_dir: str) -> Dataset | None:
+    clean_anchor_parquet = dataset_config.get("clean_anchor_parquet")
+    if not clean_anchor_parquet:
+        return None
+    return load_clean_parquet(
+        parquet_pattern=clean_anchor_parquet,
+        text_column=dataset_config["text_column"],
+        min_seconds=dataset_config.get("clean_anchor_min_duration_seconds", 0.5),
+        max_chars=dataset_config.get("max_transcript_chars", 1000),
         cache_dir=cache_dir,
-        dtype=model_dtype,
-        low_cpu_mem_usage=True,
     )
 
-    teacher.requires_grad_(False)
-    teacher.config.use_cache = False
-    return teacher.eval()
+
+def eval_schedule_callbacks(schedule_config: dict[str, Any]) -> list[EvalScheduleCallback]:
+    """Optional explicit eval/save steps, e.g. 300 then every 900 (see EvalScheduleCallback)."""
+    if not schedule_config:
+        return []
+    return [
+        EvalScheduleCallback(
+            first_steps=schedule_config.get("first_steps", []),
+            every=int(schedule_config["every"]),
+        )
+    ]
 
 
 def train(config: dict[str, Any], fold: int) -> None:
@@ -321,16 +345,7 @@ def train(config: dict[str, Any], fold: int) -> None:
     train_noise_ds = load_training_noise(dataset_config, cache_dir, noise_ds)
     train_rir_ds, validation_rir_ds = load_rir_folds(dataset_config, fold, cache_dir)
 
-    clean_anchor_ds = None
-    clean_anchor_parquet = dataset_config.get("clean_anchor_parquet")
-    if clean_anchor_parquet:
-        clean_anchor_ds = load_clean_parquet(
-            parquet_pattern=clean_anchor_parquet,
-            text_column=dataset_config["text_column"],
-            min_seconds=dataset_config.get("clean_anchor_min_duration_seconds", 0.5),
-            max_chars=dataset_config.get("max_transcript_chars", 1000),
-            cache_dir=cache_dir,
-        )
+    clean_anchor_ds = load_clean_anchors(dataset_config, cache_dir)
 
     conv_val_dataset = None
     conv_val_cache = None
@@ -375,27 +390,10 @@ def train(config: dict[str, Any], fold: int) -> None:
             f"{processor_sample_rate}"
         )
 
-    model = build_model(model_config["model_id"], cache_dir, model_dtype)
+    model = build_student(model_config["model_id"], cache_dir, model_dtype)
 
-    train_dataset = SceneDataset(
-        speech_ds=train_speech_ds,
-        noise_ds=train_noise_ds,
-        rir_ds=train_rir_ds,
-        base_seed=scene_config["base_seed"],
-        sample_rate=sample_rate,
-        number_of_noises=scene_config["number_of_noises"],
-        clean_probability=scene_config["clean_probability"],
-        teacher=distill,
-        teacher_mode=objective_config.get("teacher_mode", "reverb"),
-        snr_bands=scene_config.get("snr_bands"),
-        full_noise_offset=scene_config.get("full_noise_offset", False),
-        moving_probability=scene_config.get("moving_probability", 0.0),
-        clamp_intermittent_noise=scene_config.get("clamp_intermittent_noise", False),
-        clean_anchor_ds=clean_anchor_ds,
-        clean_anchor_probability=scene_config.get("clean_anchor_probability", 0.0),
-        clip_probability=scene_config.get("clip_probability", 0.0),
-        band_limit_probability=scene_config.get("band_limit_probability", 0.0),
-        noise_source_weights=scene_config.get("noise_source_weights"),
+    train_dataset = build_train_scene_dataset(
+        config, train_speech_ds, train_noise_ds, train_rir_ds, clean_anchor_ds
     )
     validation_dataset = SceneDataset(
         speech_ds=validation_speech_ds,
@@ -412,7 +410,7 @@ def train(config: dict[str, Any], fold: int) -> None:
         "args": TrainingArguments(output_dir=str(output_dir), **training_config),
         "train_dataset": train_dataset,
         "eval_dataset": validation_dataset,
-        "data_collator": Qwen3ASRDataCollator(
+        "data_collator": build_collator(
             processor=processor,
             sample_rate=sample_rate,
             language=scene_config["language"],
@@ -422,6 +420,7 @@ def train(config: dict[str, Any], fold: int) -> None:
         "processing_class": processor,
         "callbacks": [
             SceneEpochCallback(dataset=train_dataset),
+            *eval_schedule_callbacks(config.get("schedule", {})),
             BandWERCallback(
                 dataset=validation_dataset,
                 processor=processor,

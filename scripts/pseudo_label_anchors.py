@@ -55,21 +55,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.output.exists():
         raise FileExistsError(args.output)
 
-    from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
+    from transformers import AutoProcessor
 
     from eval_utils.transcribe import transcribe_batch
+    from training_utils.model_family import load_model
 
     processor = AutoProcessor.from_pretrained(
         args.model_id, revision=args.revision, cache_dir=str(args.cache_dir)
     )
+    # Qwen3-ASR (Musci) or Cohere Transcribe 2, whichever model_id names.
     model = (
-        Qwen3ASRForConditionalGeneration.from_pretrained(
-            args.model_id,
-            revision=args.revision,
-            cache_dir=str(args.cache_dir),
-            dtype=torch.bfloat16,
-            low_cpu_mem_usage=True,
-        )
+        load_model(args.model_id, str(args.cache_dir), torch.bfloat16, revision=args.revision)
         .eval()
         .cuda()
     )
