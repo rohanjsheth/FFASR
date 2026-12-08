@@ -162,8 +162,12 @@ def main() -> int:
             torch.cuda.reset_peak_memory_stats()
             run_steps(model, teacher, worst, collator, training_config, per_device, grad_accum,
                       run.memory_steps, run.output.parent / "sweep_tmp")
-            peak = torch.cuda.max_memory_reserved()
-            row["peak_reserved_gb"] = round(peak / 2**30, 2)
+            # The caching allocator keeps freed blocks, so reserved memory climbs towards the
+            # card's size whatever the batch; allocated memory is what the step needs. A size
+            # fits if the worst case ran without OOM and its allocated peak leaves the headroom.
+            row["peak_reserved_gb"] = round(torch.cuda.max_memory_reserved() / 2**30, 2)
+            peak = torch.cuda.max_memory_allocated()
+            row["peak_allocated_gb"] = round(peak / 2**30, 2)
             row["fits"] = peak <= (1.0 - run.headroom) * total_memory
             timer = run_steps(model, teacher, typical, collator, training_config, per_device,
                               grad_accum, run.warmup_steps + run.steps, run.output.parent / "sweep_tmp")
